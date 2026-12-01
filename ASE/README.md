@@ -1,6 +1,6 @@
 # SpawnControl (ASE)
 
-An [ArkServerApi](https://github.com/ArkServerApi/AseApi) plugin for ARK: Survival Evolved servers. It keeps wild
+An [AseApi](https://github.com/bushome/AseApi) plugin for ARK: Survival Evolved servers. It keeps wild
 creature populations in check per map: blocked classes, a maximum per class, and shared maximums for groups
 of classes. Tamed, player-owned and mission or outpost creatures are never touched.
 
@@ -24,7 +24,7 @@ shared with the ASA build:
 
 Requirements: Visual Studio 2026 with the "Desktop development with C++" workload (v145 toolset), and Git.
 
-ArkServerApi is a git submodule at `extern\AseApi`. After cloning the repository:
+AseApi is a git submodule at `extern\AseApi`. After cloning the repository:
 
 ```
 git submodule update --init --recursive
@@ -106,4 +106,4 @@ on a server. `--shipped` also checks it against the shipped values.
 | `configs\config.commented.json` | The same configuration with every setting explained. Not read by the plugin. |
 | `configs\PluginInfo.json` | Plugin metadata read by ArkServerApi. |
 | `tests\logic_tests.cpp` | Stand-alone tests for `SpawnLogic.h` and the shipped config. |
-| `extern\AseApi` | ArkServerApi submodule the plugin builds against. |
+| `extern\AseApi` | AseApi submodule the plugin builds against. |

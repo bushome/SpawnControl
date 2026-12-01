@@ -1,6 +1,6 @@
 # SpawnControl (ASA)
 
-An [AsaApi](https://github.com/ArkServerApi/AsaApi) plugin for ARK: Survival Ascended servers. It keeps wild
+An [AsaApi](https://github.com/bushome/AsaApi) plugin for ARK: Survival Ascended servers. It keeps wild
 creature populations in check per map: blocked classes, a maximum per class, and shared maximums for groups
 of classes. Tamed, player-owned and mission or outpost creatures are never touched.
 
@@ -32,7 +32,7 @@ git submodule update --init --recursive
 ```
 
 1. Build `extern\AsaApi\AsaApi.sln` (**Release / x64**) so `AsaApi.lib` lands in `extern\AsaApi\out_lib\`,
-   or copy `AsaApi.lib` there from the `Lib` folder of the AsaApi release zip your servers run.
+   or copy `AsaApi.lib` there from the [AsaApi release](https://github.com/bushome/AsaApi/releases).
 2. Open `SpawnControl.sln`, select **Release / x64**, build.
 
 `fmt` comes from vcpkg through the manifest in `vcpkg.json` (Visual Studio's bundled vcpkg; triplet
