@@ -185,7 +185,17 @@
       ],
       // Repeat spots of under-mesh removals become block areas by themselves, saved to <Map>.auto.json in the
       // SharedConfig folder (needs UnderMesh Remove and a map file). Off unless Enabled.
-      "AutoBlockRepeats": { "Enabled": false, "MinRemoved": 5, "MaxRadiusInFoundations": 15, "MaxAreas": 50 }
+      "AutoBlockRepeats": { "Enabled": false, "MinRemoved": 5, "MaxRadiusInFoundations": 15, "MaxAreas": 50 },
+      // Spawn zones by their object name (see List failing for the ones that never spawn). EnableZones keeps zones
+      // switched on that the map or save has switched off; DisableZones keeps zones switched off. A name in both
+      // stays off. Both are checked again after every census.
+      "EnableZones": [],
+      "DisableZones": [],
+      // Zones that fail every spawn pass on their own, this run and before it (their counters in the save), are
+      // switched off by themselves and kept in the DisableZones list of <Map>.auto.json. Time-of-day zones and
+      // zones whose entries SpawnControl refused are never switched off. Needs a map file and a SharedConfig
+      // folder. Off unless Enabled. MinFailedPasses is at least 100 (500 is about an hour).
+      "AutoDisableZones": { "Enabled": false, "MinFailedPasses": 500, "MaxZones": 100 }
     }
   }
 }

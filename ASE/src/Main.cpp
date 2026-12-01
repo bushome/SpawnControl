@@ -35,6 +35,7 @@
 #include <charconv>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -227,6 +228,16 @@ namespace
 	int g_zone_spawn_depth = 0;                         // > 0 while a zone is spawning its creatures
 	uint64_t g_zone_spawn_calls = 0;
 	ANPCZoneManager* g_current_zone = nullptr;          // the zone whose SpawnNPCs is running
+	// Per zone: SpawnNPCs passes since load, and how many of them returned true.
+	struct ZoneCalls
+	{
+		uint64_t calls = 0;
+		uint64_t returned_true = 0;
+		int64_t base_failures = 0;  // the game's counters at its first pass since load (they may come from the save)
+		int64_t base_spawned = 0;
+		uint64_t refused = 0;       // its entries SpawnControl refused (creatures at their limit, or zone stopped)
+	};
+	std::unordered_map<ANPCZoneManager*, ZoneCalls> g_zone_calls;
 
 	struct ZoneStats
 	{
@@ -260,6 +271,22 @@ namespace
 	std::unordered_map<ANPCZoneManager*, ZoneStats> g_zone_stats;
 	size_t g_zones_stopped = 0;        // by block areas
 	size_t g_mesh_zones_stopped = 0;   // by under-mesh removals
+	// AutoDisableZones: zones that keep failing on their own, switched off and kept in <Map>.auto.json.
+	uint64_t g_auto_zones_disabled = 0;     // since load
+	bool g_auto_disable_warned = false;     // "cannot run here" said once per load
+	void EnableNamedZones(bool search);
+	void RunAutoDisableZones();
+
+	// EnableZones / DisableZones: named zones kept switched on or off (found once per load, checked each census).
+	struct EnabledZone
+	{
+		ANPCZoneManager* zone = nullptr;
+		std::string name;
+		bool on = true;       // the state SpawnControl keeps it in
+		bool is_auto = false; // from AutoDisableZones (<Map>.auto.json), not the map file
+	};
+	std::vector<EnabledZone> g_enable_zone_list;
+	uint64_t g_zones_switched_on = 0;   // times a listed zone was found in the wrong state and switched, since load
 
 	// The zone each creature spawned from, while UnderMesh.StopZones is on. Pruned each census.
 	struct CreatureOrigin
@@ -601,12 +628,8 @@ namespace
 			g_section_source += ", which has no section of its own";
 		}
 		g_auto_block_warned = false;
-		if (g_map_known && g_rules != nullptr && !g_rules->enable_zones.empty())
-			PluginLog()->warn("EnableZones is not built for ASE yet; ignored for {}", g_rules->name);
-		if (g_map_known && g_rules != nullptr && !g_rules->disable_zones.empty())
-			PluginLog()->warn("DisableZones is not built for ASE yet; ignored for {}", g_rules->name);
-		if (g_map_known && g_rules != nullptr && (g_rules->auto_disable.enabled || !g_rules->auto_disabled_zones.empty()))
-			PluginLog()->warn("AutoDisableZones is not built for ASE yet; ignored for {}", g_rules->name);
+		g_auto_disable_warned = false;
+		EnableNamedZones(true);
 		if (g_map_known && g_rules != nullptr && !g_rules->spawn_points.empty())
 			PluginLog()->warn("SpawnPoints is not built for ASE yet; ignored for {}", g_rules->name);
 		if (g_map_known && !was_known)
@@ -1203,6 +1226,8 @@ namespace
 		g_census_running = false;
 		g_seconds_since_census = 0;
 		RunAutoBlock(); // new areas apply from the next census
+		RunAutoDisableZones();
+		EnableNamedZones(false);
 
 		std::vector<ClassRule> rules;
 		rules.reserve(g_classes.size());
@@ -1367,6 +1392,186 @@ namespace
 	{
 		UObject* object = reinterpret_cast<UObject*>(zone);
 		return object != nullptr ? object->NameField().ToString().ToString() : std::string("?");
+	}
+
+	// Finds the zones EnableZones and DisableZones name (search, once the world exists) and keeps each in its
+	// state: EnableZones on, DisableZones off (a name in both is kept off). Checked again after every census:
+	// if something keeps switching a zone back, the log shows it each time.
+	void EnableNamedZones(bool search)
+	{
+		if (search)
+		{
+			g_enable_zone_list.clear();
+			UWorld* world = World();
+			if (g_rules == nullptr || world == nullptr)
+				return;
+			// Wanted state per name; DisableZones last so it wins over EnableZones.
+			std::vector<std::pair<std::string, bool>> wanted;
+			for (const std::string& name : g_rules->enable_zones)
+				wanted.emplace_back(name, true);
+			for (const std::string& name : g_rules->disable_zones)
+			{
+				bool replaced = false;
+				for (auto& [existing, on] : wanted)
+					if (EqualsNoCase(existing, name))
+					{
+						on = false;
+						replaced = true;
+					}
+				if (!replaced)
+					wanted.emplace_back(name, false);
+			}
+			const size_t first_auto = wanted.size();   // AutoDisableZones' own list, after the map file's
+			for (const std::string& name : g_rules->auto_disabled_zones)
+			{
+				bool listed = false;
+				for (const auto& [existing, on] : wanted)
+					listed = listed || EqualsNoCase(existing, name);
+				if (!listed)
+					wanted.emplace_back(name, false);
+			}
+			if (wanted.empty())
+				return;
+			std::vector<bool> found(wanted.size(), false);
+			size_t zones_seen = 0;
+			UClass* zone_class = ANPCZoneManager::GetPrivateStaticClass();
+			TArray<ULevel*> levels = world->LevelsField();
+			for (int32 l = 0; l < levels.Num(); ++l)
+			{
+				ULevel* level = levels[l];
+				if (level == nullptr)
+					continue;
+				TArray<AActor*>& actors = *GetNativePointerField<TArray<AActor*>*>(level, kLevelActorsField);
+				for (int a = 0; a < actors.Num(); ++a)
+				{
+					AActor* actor = actors[a];
+					if (actor == nullptr || zone_class == nullptr || !actor->IsA(zone_class))
+						continue;
+					++zones_seen;
+					ANPCZoneManager* zone = reinterpret_cast<ANPCZoneManager*>(actor);
+					const std::string name = ObjectName(zone);
+					for (size_t i = 0; i < wanted.size(); ++i)
+					{
+						if (!found[i] && EqualsNoCase(name, wanted[i].first))
+						{
+							found[i] = true;
+							g_enable_zone_list.push_back({ zone, name, wanted[i].second, i >= first_auto });
+						}
+					}
+				}
+			}
+			std::vector<std::string> gone;   // auto-disabled zones no longer on the map (renamed by a game update)
+			for (size_t i = 0; i < found.size(); ++i)
+			{
+				if (found[i])
+					continue;
+				if (i >= first_auto)
+					gone.push_back(wanted[i].first);
+				else
+					PluginLog()->warn("{}: no spawn zone named {} on this map", wanted[i].second ? "EnableZones" : "DisableZones",
+						wanted[i].first);
+			}
+			// Only with the map's zones in view: a search that saw none must not empty the list.
+			if (!gone.empty() && zones_seen > 0 && g_rules != &g_settings.default_rules && !g_settings.auto_folder.empty())
+			{
+				// AutoDisableZones finds them again under their new names if they still fail.
+				MapRules& rules = const_cast<MapRules&>(*g_rules);
+				for (const std::string& name : gone)
+				{
+					PluginLog()->info("AutoDisableZones: {} is no longer on this map; dropped from {}", name, AutoAreasFileName(rules.name));
+					rules.auto_disabled_zones.erase(std::remove_if(rules.auto_disabled_zones.begin(), rules.auto_disabled_zones.end(),
+						[&](const std::string& listed) { return EqualsNoCase(listed, name); }), rules.auto_disabled_zones.end());
+				}
+				SaveAutoAreas();
+			}
+		}
+		for (const EnabledZone& entry : g_enable_zone_list)
+		{
+			bool& enabled = entry.zone->bEnabledField();
+			if (enabled == entry.on)
+				continue;
+			enabled = entry.on;
+			if (entry.on)
+				PluginLog()->info(g_zones_switched_on == 0 || search ? "EnableZones: switched on {} (it was disabled)"
+					: "EnableZones: {} was disabled again; switched back on", entry.name);
+			else if (entry.is_auto)
+				PluginLog()->info(g_zones_switched_on == 0 || search ? "AutoDisableZones: kept off {} (in the auto list; it was enabled)"
+					: "AutoDisableZones: {} was enabled again; switched back off", entry.name);
+			else
+				PluginLog()->info(g_zones_switched_on == 0 || search ? "DisableZones: switched off {} (it was enabled)"
+					: "DisableZones: {} was enabled again; switched back off", entry.name);
+			++g_zones_switched_on;
+		}
+	}
+
+	// After each census: zones that keep failing on their own (ShouldAutoDisableZone) are switched off and
+	// added to the DisableZones list of <Map>.auto.json, so they stay off after a restart.
+	void RunAutoDisableZones()
+	{
+		if (g_rules == nullptr || !g_rules->auto_disable.enabled || !g_zone_hook_installed)
+			return;
+		const char* reason = nullptr;
+		if (g_rules == &g_settings.default_rules)
+			reason = "this map has no map file of its own to keep auto-disabled zones for";
+		else if (g_settings.auto_folder.empty())
+			reason = "it needs a SharedConfig folder to keep <Map>.auto.json in";
+		if (reason != nullptr)
+		{
+			if (!g_auto_disable_warned)
+				PluginLog()->warn("AutoDisableZones is on for {} but {}; nothing switched off", g_rules->name, reason);
+			g_auto_disable_warned = true;
+			return;
+		}
+		MapRules& rules = const_cast<MapRules&>(*g_rules); // g_rules points into g_settings, which is not const
+		const auto listed = [&](const std::string& name) {
+			for (const std::vector<std::string>* list : { &rules.enable_zones, &rules.disable_zones, &rules.auto_disabled_zones })
+				for (const std::string& entry : *list)
+					if (EqualsNoCase(entry, name))
+						return true;
+			return false;
+		};
+		bool added = false;
+		for (const auto& [zone, calls] : g_zone_calls)
+		{
+			if (rules.auto_disabled_zones.size() >= static_cast<size_t>(rules.auto_disable.max_zones))
+			{
+				if (!g_auto_disable_warned)
+					PluginLog()->warn("AutoDisableZones: {} already holds MaxZones ({}); no more zones switched off",
+						AutoAreasFileName(rules.name), rules.auto_disable.max_zones);
+				g_auto_disable_warned = true;
+				break;
+			}
+			if (!zone->bEnabledField())
+				continue;
+			const auto stats = g_zone_stats.find(zone);
+			if (stats != g_zone_stats.end() && stats->second.stopped)
+				continue;
+			const int64_t failures = zone->NumSpawnFailuresField() - calls.base_failures;
+			int64_t spawned = zone->NumNPCSpawnedField() - calls.base_spawned;
+			const auto churn = g_zone_churn.find(zone);
+			if (churn != g_zone_churn.end())
+				spawned = (std::max)(spawned, static_cast<int64_t>(churn->second.spawned));
+			const std::string name = ObjectName(zone);
+			if (!ShouldAutoDisableZone(rules.auto_disable, name, failures, spawned, calls.base_failures, calls.base_spawned, calls.refused) ||
+				listed(name))
+				continue;
+			std::string entries;
+			TArray<FNPCSpawnEntry>& list = zone->NPCSpawnEntriesField();
+			for (int e = 0; e < list.Num() && e < 3; ++e)
+				entries += (e == 0 ? "\"" : ", \"") + list[e].AnEntryName.ToString() + "\"";
+			if (list.Num() > 3)
+				entries += " +" + std::to_string(list.Num() - 3);
+			zone->bEnabledField() = false;
+			rules.auto_disabled_zones.push_back(name);
+			g_enable_zone_list.push_back({ zone, name, false, true });
+			++g_auto_zones_disabled;
+			added = true;
+			PluginLog()->info("AutoDisableZones: switched off {} ({} failed spawn passes since load, {} spawned; before load {} failed, {} spawned; spawns {}){}", name,
+				failures, (std::max)(spawned, int64_t{ 0 }), calls.base_failures, calls.base_spawned, entries.empty() ? std::string("nothing") : entries,
+				zone->bOnlySpawnInWaterField() ? "; only in water" : "");
+		}
+		if (added)
+			SaveAutoAreas();
 	}
 
 	// Under-mesh zone stopping: on with UnderMesh Remove and StopZones, and only when spawns can be traced to
@@ -1585,6 +1790,7 @@ namespace
 			if (zone != g_zone_stats.end() && zone->second.stopped)
 			{
 				++g_stopped_zone_refusals;
+				++g_zone_calls[_this].refused;
 				return false;
 			}
 		}
@@ -1602,6 +1808,7 @@ namespace
 			{
 				++g_entry_refused;
 				++g_refused_since_log[first_full];
+				++g_zone_calls[_this].refused;
 			}
 		}
 		catch (const std::exception& exception)
@@ -1632,6 +1839,12 @@ namespace
 				churn->second.holding = false;
 			}
 		}
+		ZoneCalls& calls = g_zone_calls[_this];
+		if (calls.calls == 0)
+		{
+			calls.base_failures = _this->NumSpawnFailuresField();
+			calls.base_spawned = _this->NumNPCSpawnedField();
+		}
 		++g_zone_spawn_depth;
 		++g_zone_spawn_calls;
 		ANPCZoneManager* const outer_zone = g_current_zone;
@@ -1639,6 +1852,9 @@ namespace
 		const bool spawn_returned_true = ANPCZoneManager_SpawnNPCs_original(_this);
 		g_current_zone = outer_zone;
 		--g_zone_spawn_depth;
+		++calls.calls;
+		if (spawn_returned_true)
+			++calls.returned_true;
 		return spawn_returned_true;
 	}
 
@@ -1922,6 +2138,73 @@ namespace
 		}
 	}
 
+	// Zones that keep trying and almost never spawn (IsFailingZone), worst first, each with where its first
+	// spawn volume is, so the spot can be looked at with Zones. Spawns are the larger of the game's counter
+	// and the spawns this plugin traced to the zone. A zone switched off stops adding to its count.
+	// Shows at most `shown` zones; returns how many qualify.
+	size_t AppendFailingZones(std::ostringstream& out, size_t shown)
+	{
+		if (!g_zone_hook_installed)
+			return 0;
+		struct Failing
+		{
+			ANPCZoneManager* zone = nullptr;
+			int64_t failures = 0;
+			int64_t spawned = 0;
+			uint64_t passes = 0;
+		};
+		std::vector<Failing> failing;
+		for (const auto& [zone, calls] : g_zone_calls)
+		{
+			Failing row;
+			row.zone = zone;
+			row.failures = zone->NumSpawnFailuresField() - calls.base_failures;
+			row.spawned = zone->NumNPCSpawnedField() - calls.base_spawned;
+			const auto churn = g_zone_churn.find(zone);
+			if (churn != g_zone_churn.end())
+				row.spawned = (std::max)(row.spawned, static_cast<int64_t>(churn->second.spawned));
+			row.passes = calls.calls;
+			if (IsFailingZone(row.failures, row.spawned))
+				failing.push_back(row);
+		}
+		if (failing.empty())
+			return 0;
+		std::sort(failing.begin(), failing.end(), [](const Failing& a, const Failing& b) {
+			return a.failures != b.failures ? a.failures > b.failures : ObjectName(a.zone) < ObjectName(b.zone); });
+		out << "Failing zones (since load, " << kFailingZoneMinFailures << "+ failed spawn passes and at most 1 spawn per "
+			<< kFailingZoneSpawnShare << "; DisableZones or AutoDisableZones switches one off): " << failing.size()
+			<< (failing.size() > shown ? std::string("; ") + kCmdList + " failing shows all" : std::string()) << "\n";
+		for (size_t i = 0; i < failing.size() && i < shown; ++i)
+		{
+			const Failing& row = failing[i];
+			out << "  " << ObjectName(row.zone) << ": " << row.failures << " failures, " << (std::max)(row.spawned, int64_t{ 0 })
+				<< " spawned, " << row.passes << " spawn passes" << (row.zone->bEnabledField() ? "" : "; now DISABLED")
+				<< (row.zone->bOnlySpawnInWaterField() ? "; only in water" : "");
+			TArray<FNPCSpawnEntry>& entries = row.zone->NPCSpawnEntriesField();
+			for (int e = 0; e < entries.Num() && e < 3; ++e)
+				out << (e == 0 ? "; spawns \"" : ", \"") << entries[e].AnEntryName.ToString() << "\"";
+			if (entries.Num() > 3)
+				out << " +" << entries.Num() - 3;
+			auto& volumes = row.zone->LinkedZoneSpawnVolumeEntriesField();
+			for (int v = 0; v < volumes.Num() && v < 64; ++v)
+			{
+				// The entry is opaque in the ASE header; its first member is the spawn volume pointer.
+				AActor* volume = *reinterpret_cast<AActor**>(&volumes[v]);
+				if (volume == nullptr)
+					continue;
+				FVector origin{}, extent{};
+				volume->GetActorBounds(false, &origin, &extent);
+				out << "; first spawn volume at " << static_cast<int>(origin.X) << " " << static_cast<int>(origin.Y) << " "
+					<< static_cast<int>(origin.Z);
+				break;
+			}
+			out << "\n";
+		}
+		if (failing.size() > shown)
+			out << "  ... and " << failing.size() - shown << " more\n";
+		return failing.size();
+	}
+
 	std::string ListText(std::string_view filter)
 	{
 		constexpr std::string_view whitespace = " \t\r\n";
@@ -1931,6 +2214,22 @@ namespace
 		std::ostringstream out;
 		out << "SpawnControl on " << (g_map_name.empty() ? std::string("?") : g_map_name) << ": section "
 			<< (g_rules != nullptr ? g_rules->name : std::string("none")) << " (" << g_section_source << ")\n";
+
+		if (EqualsNoCase(filter, "failing"))
+		{
+			if (!g_zone_hook_installed)
+				out << "Zone spawn hook not installed: failing zones can't be tracked.\n";
+			else if (AppendFailingZones(out, (std::numeric_limits<size_t>::max)()) == 0)
+				out << "No failing zones yet (" << kFailingZoneMinFailures << "+ failed spawn passes since load needed).\n";
+			if (g_rules != nullptr && !g_rules->auto_disabled_zones.empty())
+			{
+				out << "Auto-disabled zones (" << AutoAreasFileName(g_rules->name) << "): " << g_rules->auto_disabled_zones.size() << "\n";
+				for (const EnabledZone& entry : g_enable_zone_list)
+					if (entry.is_auto)
+						out << "  " << entry.name << ": " << (entry.zone->bEnabledField() ? "enabled" : "DISABLED") << "\n";
+			}
+			return out.str();
+		}
 
 		if (!g_settings_loaded)
 		{
@@ -1982,6 +2281,8 @@ namespace
 			const auto low = std::count_if(g_usual.begin(), g_usual.end(), [](const UsualCount& usual) { return usual.low && usual.usual > 0; });
 			if (low > 0)
 				out << "Underpopulated classes: " << low << "\n";
+			if (g_rules != nullptr && (g_rules->auto_disable.enabled || !g_rules->auto_disabled_zones.empty()))
+				out << "Auto-disabled zones: " << g_rules->auto_disabled_zones.size() << " (" << g_auto_zones_disabled << " switched off since load)\n";
 			out << "For details, run " << kCmdList << " verbose.\n";
 			return out.str();
 		}
@@ -2062,6 +2363,32 @@ namespace
 					out << (i == 0 ? " " : ", ") << rows[i].first << " " << g_classes[rows[i].second].info.short_name;
 				out << (rows.size() > 8 ? ", ...\n" : "\n");
 			}
+		}
+
+		AppendFailingZones(out, 10);
+		if (g_rules != nullptr && (g_rules->auto_disable.enabled || !g_rules->auto_disabled_zones.empty()))
+			out << "Auto-disabled zones: " << g_rules->auto_disabled_zones.size() << " in " << AutoAreasFileName(g_rules->name) << " ("
+				<< g_auto_zones_disabled << " switched off since load"
+				<< (g_rules->auto_disable.enabled ? "; switching off at " + std::to_string(g_rules->auto_disable.min_failed_passes) +
+					"+ failed passes, at most " + std::to_string(g_rules->auto_disable.max_zones) : std::string("; AutoDisableZones off, kept off anyway"))
+				<< ")\n";
+		if (g_rules != nullptr && (!g_rules->enable_zones.empty() || !g_rules->disable_zones.empty() || !g_rules->auto_disabled_zones.empty()))
+		{
+			size_t auto_shown = 0;
+			for (const EnabledZone& entry : g_enable_zone_list)
+				auto_shown += entry.is_auto ? 1 : 0;
+			out << "EnableZones/DisableZones: " << g_enable_zone_list.size() - auto_shown << " of "
+				<< g_rules->enable_zones.size() + g_rules->disable_zones.size() << " named zones found, plus " << auto_shown
+				<< " auto-disabled; switched " << g_zones_switched_on << " time(s) since load\n";
+			for (const EnabledZone& entry : g_enable_zone_list)
+			{
+				if (entry.is_auto)
+					continue;
+				out << "  " << entry.name << ": " << (entry.zone->bEnabledField() ? "enabled" : "DISABLED")
+					<< " (kept " << (entry.on ? "on" : "off") << ")\n";
+			}
+			if (auto_shown > 0)
+				out << "  (auto-disabled zones: " << kCmdList << " failing lists them)\n";
 		}
 
 		// Ruled classes and groups show the live count: the last census, minus what it queued for removal,

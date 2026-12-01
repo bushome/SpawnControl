@@ -10,7 +10,7 @@ Use `cheat SpawnControl.List` in the admin console. `List`, `Rules` and `Reload`
 | `SpawnControl.List` | both | Quick status with the active profile, census totals, removal queue and warnings. |
 | `SpawnControl.List verbose` | both | Full report with timings, counts by class, rules and location details. Use this to get the full report from earlier releases. |
 | `SpawnControl.List <text>` | both | Classes whose path contains the text, with counts, rules, full path and parent classes. |
-| `SpawnControl.List failing` | ASA | Failing zones and zones switched off by `AutoDisableZones`. |
+| `SpawnControl.List failing` | ASA, ASE | Failing zones and zones switched off by `AutoDisableZones`. |
 | `SpawnControl.Rules` | both | What this server is running with: the section and why it was picked, every file read, the General settings, then one line per map value saying whether it is the section's own or from `Default`, e.g. `UnderMesh.ChecksPerSecond = 40  (map; default 20)` or `Limit.Dodo_Character_BP_C removed  (map; default 250)`. |
 | `SpawnControl.Reload` | both | Re-reads `config.json` (and the shared file or folder it points to). A broken file keeps the old settings and reports the error. Live counts carry over, so limits keep holding without waiting for a census: classes that already had a rule keep their count, newly ruled classes start from the last census. |
 | `SpawnControl.MeshHere [foundations]` | both | Runs the game's under-mesh test right now on every creature within that many foundations of you (default 30, up to 200), whatever its state, and lists each one, under first, then nearest first: class, distance, height difference, wild/mission/summoned/tamed, awake or in stasis, the result (`UNDER (overlapping)`, `UNDER (below)` or `clear`) with what the test hit, and the hit and ground heights. For checking suspects and finding misses. See [Under-mesh](under-mesh.md#reading-suspects). |
@@ -32,11 +32,11 @@ removals (average and worst, in ms); zone entries checked and refused; zones hel
 unheld zones feeding the most removals; underpopulated classes; every limited or blocked class and every group with its count now and
 each member's count; the density rules with the 10 fullest cubes each found last census, one per spot (count,
 location for `setplayerpos`, top classes); under-mesh results, repeat spots, stopped zones and block areas
-(auto areas marked `(auto)`); on ASA, spawn points, failing zones, auto-disabled zones (count; `List failing`
-lists them), the zones named in `EnableZones` and `DisableZones`, and the Genesis ocean band; the report
+(auto areas marked `(auto)`); failing zones, auto-disabled zones (count; `List failing`
+lists them) and the zones named in `EnableZones` and `DisableZones`; on ASA, also spawn points and the Genesis ocean band; the report
 families; and the ten largest classes without a rule, which are the candidates for a limit.
 
-**Failing zones** (ASA) lists zones that keep trying and almost never spawn: at least 100 failed spawn
+**Failing zones** lists zones that keep trying and almost never spawn: at least 100 failed spawn
 passes since load (the game counts one failure per failed pass; zones pass every ~7 s, so about 12 minutes)
 and at most one spawn per 1000 failures, worst first (10 shown; `SpawnControl.List failing` shows all), each
 with its failures, spawns, spawn passes, `only in water` if set, its first three spawn entries and where its

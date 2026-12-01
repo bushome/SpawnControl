@@ -32,7 +32,8 @@ for ASA maps.
   while; populations differ between the games.
 - **Block areas, `<Map>.auto.json` files and coordinates** are tied to ASA geometry: drop them all. Keep
   `AutoBlockRepeats` enabled so ASE builds its own.
-- **ASA-only settings:** drop `AsaGen1OceanBand`, `EnableZones`, `DisableZones`, `AutoDisableZones` and `SpawnPoints`.
+- **ASA-only settings:** drop `AsaGen1OceanBand` and `SpawnPoints`. `EnableZones`, `DisableZones` and `AutoDisableZones`
+  work on ASE too, but zone names are per game: drop the names and let `AutoDisableZones` build ASE's own list.
 - **Section names:** ASE map names differ (no `_WP`, some end in `_P`). Keying sections by `-ServerKey=` and
   naming the map files after the server keys avoids the problem. Check each server's load line or
   `SpawnControl.Rules` after the first start.

@@ -2,8 +2,9 @@
 
 [Back to the docs index](README.md)
 
-*ASA only.* Tools for the opposite problem: places that spawn too little. ASE ignores `EnableZones` and
-`SpawnPoints` with a warning and has no `Zones` command.
+Tools for the opposite problem: places that spawn too little. `EnableZones`, `DisableZones`, `AutoDisableZones` and
+`SpawnControl.List failing` work on ASA and ASE. `SpawnPoints` and the `Zones` command are *ASA only*: ASE ignores
+`SpawnPoints` with a warning and has no `Zones` command, so on ASE take zone names from `List failing` and the log.
 
 - [Diagnosing a zone: SpawnControl.Zones](#diagnosing-a-zone-spawncontrolzones)
 - [EnableZones](#enablezones)

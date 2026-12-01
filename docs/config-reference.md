@@ -154,9 +154,9 @@ picked and why.
 | `BlockAreas` | Places where no wild creature belongs. See [Under-mesh and block areas](under-mesh.md#blockareas). |
 | `AutoBlockRepeats` | Turn repeat under-mesh spots into block areas automatically. See [Under-mesh and block areas](under-mesh.md#autoblockrepeats). |
 | `AsaGen1OceanBand` | *ASA only*, Genesis 1 only. See [Under-mesh and block areas](under-mesh.md#asagen1oceanband). |
-| `EnableZones` | *ASA only*. Switch disabled spawn zones back on. See [Zones and spawn points](zones-and-spawn-points.md#enablezones). |
-| `DisableZones` | *ASA only*. Switch spawn zones off, such as water-only zones that fail every pass. See [Zones and spawn points](zones-and-spawn-points.md#disablezones). |
-| `AutoDisableZones` | *ASA only*. `{ "Enabled": true, "MinFailedPasses": 500, "MaxZones": 100 }`. Switch zones that keep failing on their own off automatically, kept in `<Map>.auto.json`. See [Zones and spawn points](zones-and-spawn-points.md#autodisablezones). |
+| `EnableZones` | Switch disabled spawn zones back on. See [Zones and spawn points](zones-and-spawn-points.md#enablezones). |
+| `DisableZones` | Switch spawn zones off, such as water-only zones that fail every pass. See [Zones and spawn points](zones-and-spawn-points.md#disablezones). |
+| `AutoDisableZones` | `{ "Enabled": true, "MinFailedPasses": 500, "MaxZones": 100 }`. Switch zones that keep failing on their own off automatically, kept in `<Map>.auto.json`. See [Zones and spawn points](zones-and-spawn-points.md#autodisablezones). |
 | `SpawnPoints` | *ASA only*. Spawn creatures where the map's zones never do. See [Zones and spawn points](zones-and-spawn-points.md#spawnpoints). |
 
 ## Class keys

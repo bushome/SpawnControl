@@ -186,7 +186,7 @@
       // Repeat spots of under-mesh removals become block areas by themselves, saved to <Map>.auto.json in the
       // SharedConfig folder (needs UnderMesh Remove and a map file). Off unless Enabled.
       "AutoBlockRepeats": { "Enabled": false, "MinRemoved": 5, "MaxRadiusInFoundations": 15, "MaxAreas": 50 },
-      // ASA only from here on (ASE ignores these with a warning).
+      // EnableZones, DisableZones and AutoDisableZones also work on ASE; SpawnPoints (and AsaGen1OceanBand) are ASA only.
       // Spawn zones by the object name SpawnControl.Zones prints. EnableZones keeps zones switched on that the
       // map or save has switched off (e.g. a cave that never spawns); DisableZones keeps zones switched off, e.g.
       // ones List verbose shows under Failing zones that try every few seconds and never spawn. A name in both stays
