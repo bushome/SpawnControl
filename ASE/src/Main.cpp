@@ -1348,6 +1348,7 @@ namespace
 			return;
 
 		UClass* dino_class = APrimalDinoCharacter::GetPrivateStaticClass();
+		UClass* zone_class = g_zone_hook_installed ? ANPCZoneManager::GetPrivateStaticClass() : nullptr;
 		int budget = g_settings.census_actors_per_tick;
 		TArray<ULevel*> levels = world->LevelsField();
 
@@ -1373,8 +1374,12 @@ namespace
 				AActor* actor = actors[g_census_actor++];
 				--budget;
 				++g_building.actors;
-				if (actor != nullptr && actor->IsA(dino_class))
+				if (!actor)
+					continue;
+				if (actor->IsA(dino_class))
 					CountCreature(static_cast<APrimalDinoCharacter*>(actor));
+				else if (zone_class && actor->IsA(zone_class))
+					g_zone_calls.try_emplace(reinterpret_cast<ANPCZoneManager*>(actor));
 			}
 			if (g_census_actor >= actors.Num())
 			{
@@ -1430,8 +1435,6 @@ namespace
 				if (!listed)
 					wanted.emplace_back(name, false);
 			}
-			if (wanted.empty())
-				return;
 			std::vector<bool> found(wanted.size(), false);
 			size_t zones_seen = 0;
 			UClass* zone_class = ANPCZoneManager::GetPrivateStaticClass();
@@ -1449,6 +1452,9 @@ namespace
 						continue;
 					++zones_seen;
 					ANPCZoneManager* zone = reinterpret_cast<ANPCZoneManager*>(actor);
+					g_zone_calls.try_emplace(zone);
+					if (wanted.empty())
+						continue;
 					const std::string name = ObjectName(zone);
 					for (size_t i = 0; i < wanted.size(); ++i)
 					{
@@ -1533,6 +1539,8 @@ namespace
 		bool added = false;
 		for (const auto& [zone, calls] : g_zone_calls)
 		{
+			if (calls.calls == 0)
+				continue;
 			if (rules.auto_disabled_zones.size() >= static_cast<size_t>(rules.auto_disable.max_zones))
 			{
 				if (!g_auto_disable_warned)
@@ -1790,7 +1798,8 @@ namespace
 			if (zone != g_zone_stats.end() && zone->second.stopped)
 			{
 				++g_stopped_zone_refusals;
-				++g_zone_calls[_this].refused;
+				if (const auto calls = g_zone_calls.find(_this); calls != g_zone_calls.end())
+					++calls->second.refused;
 				return false;
 			}
 		}
@@ -1808,7 +1817,8 @@ namespace
 			{
 				++g_entry_refused;
 				++g_refused_since_log[first_full];
-				++g_zone_calls[_this].refused;
+				if (const auto calls = g_zone_calls.find(_this); calls != g_zone_calls.end())
+					++calls->second.refused;
 			}
 		}
 		catch (const std::exception& exception)
@@ -1839,11 +1849,12 @@ namespace
 				churn->second.holding = false;
 			}
 		}
-		ZoneCalls& calls = g_zone_calls[_this];
-		if (calls.calls == 0)
+		const auto found = g_zone_calls.find(_this);
+		auto* calls = found != g_zone_calls.end() ? &found->second : nullptr;
+		if (calls && calls->calls == 0)
 		{
-			calls.base_failures = _this->NumSpawnFailuresField();
-			calls.base_spawned = _this->NumNPCSpawnedField();
+			calls->base_failures = _this->NumSpawnFailuresField();
+			calls->base_spawned = _this->NumNPCSpawnedField();
 		}
 		++g_zone_spawn_depth;
 		++g_zone_spawn_calls;
@@ -1852,9 +1863,12 @@ namespace
 		const bool spawn_returned_true = ANPCZoneManager_SpawnNPCs_original(_this);
 		g_current_zone = outer_zone;
 		--g_zone_spawn_depth;
-		++calls.calls;
-		if (spawn_returned_true)
-			++calls.returned_true;
+		if (calls)
+		{
+			++calls->calls;
+			if (spawn_returned_true)
+				++calls->returned_true;
+		}
 		return spawn_returned_true;
 	}
 
