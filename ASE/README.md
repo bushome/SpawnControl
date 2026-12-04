@@ -1,6 +1,6 @@
 # SpawnControl (ASE)
 
-An [AseApi](https://github.com/bushome/AseApi) plugin for ARK: Survival Evolved servers. It keeps wild
+An [AseApi](https://github.com/bushome/AseApi-Aquatica) plugin for ARK: Survival Evolved servers. It keeps wild
 creature populations in check per map: blocked classes, a maximum per class, and shared maximums for groups
 of classes. Tamed, player-owned and mission or outpost creatures are never touched.
 

@@ -26,7 +26,7 @@ a map. [`tools/Make-Limits.ps1`](tools/Make-Limits.ps1) turns a `ListDinos` surv
 | Folder | Game | Server API (submodule) | Map section picked by |
 |---|---|---|---|
 | [`ASA`](ASA/README.md) | ARK: Survival Ascended | [AsaApi](https://github.com/bushome/AsaApi) at `ASA/extern/AsaApi` | `-SpawnControlMap=`, `-ServerKey=` or map name (`_WP` optional) |
-| [`ASE`](ASE/README.md) | ARK: Survival Evolved | [AseApi, Aquatica build](https://github.com/bushome/AseApi) at `ASE/extern/AseApi` | `-SpawnControlMap=`, `-ServerKey=` or map name |
+| [`ASE`](ASE/README.md) | ARK: Survival Evolved | [AseApi, Aquatica build](https://github.com/bushome/AseApi-Aquatica) at `ASE/extern/AseApi` | `-SpawnControlMap=`, `-ServerKey=` or map name |
 
 Each folder is a self-contained Visual Studio solution. Clone with submodules:
 
