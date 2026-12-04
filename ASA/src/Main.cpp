@@ -16,13 +16,14 @@
 //   - Removals never happen in the hook or in bulk: a queue drains RemovalsPerTick creatures per second,
 //     each re-checked before it is destroyed (still wild, still not a mission creature, rule still set).
 //
-// Everything runs on the game thread (the hook, AsaApi's one-second timer callback and the commands), so
-// the globals below need no locking.
+// Hooks, commands and gameplay state stay on the game thread. The save worker receives copied data only.
 
 #include "API/ARK/Ark.h"
 
+#include <atomic>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cwctype>
 #include <deque>
@@ -34,13 +35,16 @@
 #include <optional>
 #include <random>
 #include <map>
+#include <mutex>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "SpawnLogic.h"
@@ -138,6 +142,7 @@ namespace
 		std::vector<size_t> family_mission;
 	};
 
+	std::atomic<DWORD> g_game_thread{0};
 	Settings g_settings;
 	bool g_settings_loaded = false;
 	const MapRules* g_rules = nullptr; // points into g_settings
@@ -798,11 +803,14 @@ namespace
 		return text.empty() ? std::string("?") : text;
 	}
 
+	void FinishAutoAreaSaves();
+
 	// Loads config.json. On failure the previous settings stay in force.
 	bool ReloadSettings(std::string& error)
 	{
 		try
 		{
+			FinishAutoAreaSaves();
 			Settings settings = LoadSettings();
 			// The ocean band key is read here (ReadOceanBand), not by the shared parser.
 			const std::string band_warning = std::string(".") + kOceanBandKey + " is not a known setting here";
@@ -1202,31 +1210,108 @@ namespace
 		g_refresh_items.clear();
 	}
 
-	// Writes this map's auto areas to <Map>.auto.json in the SharedConfig folder, through a temporary file so
-	// a reader never sees half of it.
+	struct AutoAreaSave
+	{
+		std::filesystem::path path;
+		std::vector<BlockArea> areas;
+		std::vector<std::string> disabled_zones;
+	};
+
+	class AutoAreaWriter
+	{
+	public:
+		void Submit(AutoAreaSave save)
+		{
+			std::lock_guard lock(mutex_);
+			if (!worker_.joinable())
+				worker_ = std::jthread([this](std::stop_token stop) { Run(stop); });
+			// Each snapshot is complete. A newer save supersedes a pending one for the same map.
+			pending_ = std::move(save);
+			ready_.notify_one();
+		}
+
+		std::string TakeError()
+		{
+			std::lock_guard lock(mutex_);
+			return std::exchange(error_, {});
+		}
+
+		void Finish()
+		{
+			if (worker_.joinable())
+			{
+				worker_.request_stop();
+				worker_.join();
+			}
+		}
+
+	private:
+		static void Write(const AutoAreaSave& save)
+		{
+			auto temporary_path = save.path;
+			temporary_path += "." + std::to_string(GetCurrentProcessId()) + ".tmp";
+			std::ofstream file(temporary_path, std::ios::binary | std::ios::trunc);
+			file << AutoAreasJson(save.areas, save.disabled_zones).dump(2) << "\n";
+			file.close();
+			if (!file)
+				throw std::runtime_error("write failed for " + SpawnControl::detail::Utf8FromPath(temporary_path));
+			std::filesystem::rename(temporary_path, save.path);
+		}
+
+		void Run(std::stop_token stop)
+		{
+			for (;;)
+			{
+				std::optional<AutoAreaSave> save;
+				{
+					std::unique_lock lock(mutex_);
+					if (!ready_.wait(lock, stop, [this] { return pending_.has_value(); }))
+						return;
+					save.swap(pending_);
+				}
+				try
+				{
+					Write(*save);
+				}
+				catch (const std::exception& error)
+				{
+					std::lock_guard lock(mutex_);
+					error_ = SpawnControl::detail::Utf8FromPath(save->path) + ": " + error.what();
+				}
+			}
+		}
+
+		std::mutex mutex_;
+		std::condition_variable_any ready_;
+		std::optional<AutoAreaSave> pending_;
+		std::string error_;
+		std::jthread worker_;
+	};
+
+	AutoAreaWriter& AreaWriter()
+	{
+		static AutoAreaWriter writer;
+		return writer;
+	}
+
+	void ReportAutoAreaSaveError()
+	{
+		if (const std::string error = AreaWriter().TakeError(); !error.empty())
+			PluginLog()->error("Could not save {}; the new auto areas and zones hold until the next reload", error);
+	}
+
+	void FinishAutoAreaSaves()
+	{
+		// A reload reads the same file. Finish the last write before opening it.
+		AreaWriter().Finish();
+		ReportAutoAreaSaveError();
+	}
+
 	void SaveAutoAreas()
 	{
-		namespace fs = std::filesystem;
-		const fs::path path = SpawnControl::detail::PathFromUtf8(g_settings.auto_folder) / SpawnControl::detail::PathFromUtf8(AutoAreasFileName(g_rules->name));
-		fs::path temporary_path = path;
-		temporary_path += ".tmp";
-		try
-		{
-			{
-				std::ofstream file(temporary_path, std::ios::binary | std::ios::trunc);
-				if (!file.is_open())
-					throw std::runtime_error("cannot write " + SpawnControl::detail::Utf8FromPath(temporary_path));
-				file << AutoAreasJson(g_rules->block_areas, g_rules->auto_disabled_zones).dump(2) << "\n";
-				if (!file)
-					throw std::runtime_error("write failed for " + SpawnControl::detail::Utf8FromPath(temporary_path));
-			}
-			fs::rename(temporary_path, path);
-		}
-		catch (const std::exception& e)
-		{
-			PluginLog()->error("Could not save {}: {}; the new auto areas and zones hold until the next reload",
-				SpawnControl::detail::Utf8FromPath(path), e.what());
-		}
+		auto path = SpawnControl::detail::PathFromUtf8(g_settings.auto_folder) /
+			SpawnControl::detail::PathFromUtf8(AutoAreasFileName(g_rules->name));
+		AreaWriter().Submit({ std::move(path), g_rules->block_areas, g_rules->auto_disabled_zones });
 	}
 
 	// After each census: repeat spots of under-mesh removals become block areas, so their zones are stopped
@@ -1740,124 +1825,118 @@ namespace
 		}
 	}
 
-	// Arrays of game structs are walked with each struct's size in the running game, not the API header's.
-	// When a game update changes a struct and the header is not updated, indexing with the header's size
-	// reads every element after the first from the wrong place (a Zones crash on AsaApi 2.1, Nov 2026).
-	// The two sizes are compared and logged once; the header's size is only a fallback.
+	// A missing or changed reflection description disables the affected spawn inspection.
+	std::string FieldKind(FProperty* property)
+	{
+		const auto* type = *GetNativePointerField<void**>(property, "FField.ClassPrivate");
+		return type ? GetNativePointerField<FName*>(type, "FFieldClass.Name")->ToString().ToString() : std::string{};
+	}
+
 	template <typename T>
 	size_t GameStride(const char* name)
 	{
-		static size_t stride = 0;
-		static bool fallback_logged = false;
-		if (stride != 0)
-			return stride;
-		size_t game = 0;
-		if (UScriptStruct* script_struct = FindScriptStruct<T>())
+		static const size_t stride = [name]
 		{
-			const size_t size = static_cast<size_t>((std::max)(script_struct->PropertiesSizeField(), 0));
-			const size_t align = static_cast<size_t>((std::max)(static_cast<int>(script_struct->MinAlignmentField()), 1));
-			if (size > 0 && (align & (align - 1)) == 0)
-				game = (size + align - 1) & ~(align - 1);
-		}
-		if (game == 0)
-		{
-			if (!fallback_logged)
-				PluginLog()->warn("{}: size not found in the game yet; using the API header's {} bytes", name, sizeof(T));
-			fallback_logged = true;
-			return sizeof(T);
-		}
-		if (game != sizeof(T))
-		{
-			PluginLog()->warn("{}: the game's struct is {} bytes, the API header's {}; using the game's size", name, game, sizeof(T));
-			LogStructLayout(FindScriptStruct<T>(), name);
-		}
-		else
-			PluginLog()->info("{}: {} bytes, matches the API header", name, game);
-		stride = game;
+			auto* script = FindScriptStruct<T>();
+			const int size = script ? script->PropertiesSizeField() : 0;
+			const int align = script ? script->MinAlignmentField() : 0;
+			if (size <= 0 || align <= 0 || (align & (align - 1)) != 0)
+			{
+				PluginLog()->warn("{} reflection is unavailable; skipping spawn inspection for it", name);
+				return size_t{0};
+			}
+			return (static_cast<size_t>(size) + align - 1) & ~(static_cast<size_t>(align) - 1);
+		}();
 		return stride;
 	}
 
-	FNPCSpawnEntry& EntryAt(TArray<FNPCSpawnEntry>& entries, int index)
+	FNPCSpawnEntry* EntryAt(TArray<FNPCSpawnEntry>& entries, int index)
 	{
-		return *reinterpret_cast<FNPCSpawnEntry*>(reinterpret_cast<char*>(entries.GetData()) +
-			static_cast<size_t>(index) * GameStride<FNPCSpawnEntry>("FNPCSpawnEntry"));
+		const size_t stride = GameStride<FNPCSpawnEntry>("FNPCSpawnEntry");
+		return stride && entries.IsValidIndex(index)
+			? reinterpret_cast<FNPCSpawnEntry*>(reinterpret_cast<char*>(entries.GetData()) + index * stride)
+			: nullptr;
 	}
 
-	FLinkedZoneSpawnVolumeEntry& VolumeEntryAt(TArray<FLinkedZoneSpawnVolumeEntry>& volumes, int index)
+	bool ValidateField(FProperty* property, int size, size_t stride, const char* kind)
 	{
-		return *reinterpret_cast<FLinkedZoneSpawnVolumeEntry*>(reinterpret_cast<char*>(volumes.GetData()) +
-			static_cast<size_t>(index) * GameStride<FLinkedZoneSpawnVolumeEntry>("FLinkedZoneSpawnVolumeEntry"));
+		return property && property->ArrayDimField() == 1 && property->ElementSizeField() == size &&
+		       property->Offset_InternalField() >= 0 && stride >= static_cast<size_t>(size) &&
+		       static_cast<size_t>(property->Offset_InternalField()) <= stride - size && FieldKind(property) == kind;
 	}
 
-	// Where the fields SpawnControl reads sit in the game's FNPCSpawnEntry. The game's struct can differ from
-	// the API header after an update (304 vs 296 bytes on AsaApi 2.1, Nov 2026), so each offset is taken
-	// from the game's reflection data; the header's offset is only a fallback. Differences are logged once.
+	AActor* ZoneSpawnVolumeAt(TArray<FLinkedZoneSpawnVolumeEntry>& volumes, int index)
+	{
+		const size_t stride = GameStride<FLinkedZoneSpawnVolumeEntry>("FLinkedZoneSpawnVolumeEntry");
+		static const int offset = [stride]()
+		{
+			auto* script = FindScriptStruct<FLinkedZoneSpawnVolumeEntry>();
+			auto* property = script ? script->FindPropertyByName(FName("LinkedZoneSpawnVolume")) : nullptr;
+			if (!ValidateField(property, sizeof(AActor*), stride, "ObjectProperty"))
+				return -1;
+			const auto* object_class = *GetNativePointerField<UClass**>(property, "FObjectPropertyBase.PropertyClass");
+			return object_class && const_cast<UClass*>(object_class)->IsChildOf(AActor::StaticClass())
+				? property->Offset_InternalField() : -1;
+		}();
+		if (offset < 0 || !volumes.IsValidIndex(index))
+			return nullptr;
+		const auto* bytes = reinterpret_cast<const char*>(volumes.GetData()) + index * stride + offset;
+		return *reinterpret_cast<AActor* const*>(bytes);
+	}
+
 	struct SpawnEntryLayout
 	{
-		size_t name = offsetof(FNPCSpawnEntry, AnEntryName);
-		size_t classes = offsetof(FNPCSpawnEntry, NPCsToSpawn);
-		size_t weight = offsetof(FNPCSpawnEntry, EntryWeight);
+		int name = -1;
+		int classes = -1;
+		int weight = -1;
 	};
 
 	const SpawnEntryLayout& SpawnEntryOffsets()
 	{
-		static SpawnEntryLayout layout;
-		static bool resolved = false;
-		static bool fallback_logged = false;
-		if (resolved)
-			return layout;
-		UScriptStruct* script_struct = FindScriptStruct<FNPCSpawnEntry>();
-		if (script_struct == nullptr)
+		static const auto layout = []
 		{
-			if (!fallback_logged)
-				PluginLog()->warn("FNPCSpawnEntry: fields not found in the game yet; using the API header's offsets");
-			fallback_logged = true;
-			return layout;
-		}
-		const auto resolve = [&](const char* field, size_t& offset)
-		{
-			const size_t header = offset;
-			FProperty* property = script_struct->FindPropertyByName(FName(field));
-			if (property == nullptr || property->Offset_InternalField() < 0)
+			SpawnEntryLayout offsets;
+			const auto stride = GameStride<FNPCSpawnEntry>("FNPCSpawnEntry");
+			if (auto* script = FindScriptStruct<FNPCSpawnEntry>(); script && stride)
 			{
-				PluginLog()->warn("FNPCSpawnEntry.{}: not found in the game; using the API header's offset {}", field, header);
-				return;
+				auto* name = script->FindPropertyByName(FName("AnEntryName"));
+				auto* classes = script->FindPropertyByName(FName("NPCsToSpawn"));
+				auto* weight = script->FindPropertyByName(FName("EntryWeight"));
+				if (ValidateField(name, sizeof(FString), stride, "StrProperty"))
+					offsets.name = name->Offset_InternalField();
+				if (ValidateField(weight, sizeof(float), stride, "FloatProperty"))
+					offsets.weight = weight->Offset_InternalField();
+				if (ValidateField(classes, sizeof(FNPCSpawnEntry::NPCsToSpawn), stride, "ArrayProperty"))
+				{
+					auto* inner = *GetNativePointerField<FProperty**>(classes, "FArrayProperty.Inner");
+					if (inner && inner->ElementSizeField() == sizeof(TSoftClassPtr<APrimalDinoCharacter>) &&
+					    FieldKind(inner) == "SoftClassProperty")
+						offsets.classes = classes->Offset_InternalField();
+				}
 			}
-			offset = static_cast<size_t>(property->Offset_InternalField());
-			if (offset != header)
-				PluginLog()->warn("FNPCSpawnEntry.{}: the game's offset is {}, the API header's {}; using the game's", field, offset, header);
-			else
-				PluginLog()->info("FNPCSpawnEntry.{}: offset {}, matches the API header", field, offset);
-		};
-		resolve("AnEntryName", layout.name);
-		resolve("NPCsToSpawn", layout.classes);
-		resolve("EntryWeight", layout.weight);
-		resolved = true;
+			if (offsets.name < 0 || offsets.classes < 0 || offsets.weight < 0)
+				PluginLog()->warn("Some spawn entry fields do not match reflection; those fields will be skipped");
+			return offsets;
+		}();
 		return layout;
 	}
 
 	template <typename F>
-	F& EntryField(FNPCSpawnEntry& entry, size_t offset)
+	F* EntryField(FNPCSpawnEntry* entry, int offset)
 	{
-		return *reinterpret_cast<F*>(reinterpret_cast<char*>(&entry) + offset);
+		return entry && offset >= 0 ? reinterpret_cast<F*>(reinterpret_cast<char*>(entry) + offset) : nullptr;
 	}
 
-	decltype(FNPCSpawnEntry::NPCsToSpawn)& EntryClasses(FNPCSpawnEntry& entry)
+	float EntryWeight(FNPCSpawnEntry* entry)
 	{
-		return EntryField<decltype(FNPCSpawnEntry::NPCsToSpawn)>(entry, SpawnEntryOffsets().classes);
+		const auto* weight = EntryField<float>(entry, SpawnEntryOffsets().weight);
+		return weight ? *weight : 0.0f;
 	}
 
-	float EntryWeight(FNPCSpawnEntry& entry)
+	std::string EntryName(FNPCSpawnEntry* entry)
 	{
-		return EntryField<float>(entry, SpawnEntryOffsets().weight);
-	}
-
-	// Entry names can come back without text; a null string must not reach std::string.
-	std::string EntryName(FNPCSpawnEntry& entry)
-	{
-		FString& name = EntryField<FString>(entry, SpawnEntryOffsets().name);
-		const TCHAR* text = *name;
-		return text != nullptr ? name.ToString() : std::string("?");
+		const auto* name = EntryField<FString>(entry, SpawnEntryOffsets().name);
+		return name && **name ? name->ToString() : std::string("?");
 	}
 
 	// True when every creature class an entry would spawn is blocked or at its limit. An entry with no
@@ -1866,12 +1945,12 @@ namespace
 	{
 		first_full = -1;
 		bool any = false;
-		// NPCsToSpawn holds soft class pointers. Only their cached weak pointer is read: it never loads an
-		// asset, and a class that is not loaded has no creatures yet, so it cannot be full.
-		for (TSoftClassPtr<APrimalDinoCharacter>& soft : EntryClasses(*entry))
+		const auto* classes = EntryField<decltype(FNPCSpawnEntry::NPCsToSpawn)>(entry, SpawnEntryOffsets().classes);
+		if (!classes)
+			return false;
+		for (const auto& soft : *classes)
 		{
-			UObject* loaded = reinterpret_cast<FWeakObjectPtr*>(&soft)->Get(false);
-			UClass* cls = static_cast<UClass*>(loaded);
+			UClass* cls = soft.Get();
 			if (cls == nullptr)
 			{
 				++g_entry_unloaded_class;
@@ -1893,6 +1972,8 @@ namespace
 	bool Hook_ANPCZoneManager_IsValidNPCEntry(ANPCZoneManager* _this, FNPCSpawnEntry* entry)
 	{
 		const bool valid = ANPCZoneManager_IsValidNPCEntry_original(_this, entry);
+		if (g_game_thread.load() != GetCurrentThreadId())
+			return valid;
 		if (valid && !g_zone_stats.empty())
 		{
 			const auto zone = g_zone_stats.find(_this);
@@ -1935,6 +2016,8 @@ namespace
 
 	bool Hook_ANPCZoneManager_SpawnNPCs(ANPCZoneManager* _this)
 	{
+		if (g_game_thread.load() != GetCurrentThreadId())
+			return ANPCZoneManager_SpawnNPCs_original(_this);
 		if (!g_zone_churn.empty())
 		{
 			const auto churn = g_zone_churn.find(_this);
@@ -1954,13 +2037,23 @@ namespace
 			calls.base_failures = ZoneField<int>(_this, "NumSpawnFailures");
 			calls.base_spawned = ZoneField<int>(_this, "NumNPCSpawned");
 		}
-		++g_zone_spawn_depth;
+		struct ZoneScope
+		{
+			ANPCZoneManager* outer;
+			explicit ZoneScope(ANPCZoneManager* zone) : outer(g_current_zone)
+			{
+				g_current_zone = zone;
+				++g_zone_spawn_depth;
+			}
+			~ZoneScope()
+			{
+				g_current_zone = outer;
+				--g_zone_spawn_depth;
+			}
+		};
 		++g_zone_spawn_calls;
-		ANPCZoneManager* const outer_zone = g_current_zone;
-		g_current_zone = _this;
+		const ZoneScope scope(_this);
 		const bool spawn_returned_true = ANPCZoneManager_SpawnNPCs_original(_this);
-		g_current_zone = outer_zone;
-		--g_zone_spawn_depth;
 		++calls.calls;
 		if (spawn_returned_true)
 			++calls.returned_true;
@@ -1972,6 +2065,8 @@ namespace
 	void Hook_APrimalDinoCharacter_BeginPlay(APrimalDinoCharacter* _this)
 	{
 		APrimalDinoCharacter_BeginPlay_original(_this);
+		if (g_game_thread.load() != GetCurrentThreadId())
+			return;
 
 		const auto start = Clock::now();
 		try
@@ -1995,15 +2090,8 @@ namespace
 
 	void MeshTick();
 
-	void OnTimer()
+	void AdvanceCensus()
 	{
-		if (!g_settings_loaded || World() == nullptr)
-			return;
-
-		// The map name is only known once the world exists; pick the section then.
-		if (!g_map_known)
-			ApplyRules();
-
 		if (g_census_running)
 		{
 			const auto start = Clock::now();
@@ -2014,25 +2102,41 @@ namespace
 		{
 			StartCensus();
 		}
+	}
 
-		if (++g_seconds_since_log >= kLogIntervalSeconds)
-		{
-			g_seconds_since_log = 0;
-			g_mesh_logged_this_minute = 0;
-			g_band_logged_this_minute = 0;
-			LogRemovals();
-		}
+	void ReportRemovalInterval()
+	{
+		if (++g_seconds_since_log < kLogIntervalSeconds)
+			return;
+		g_seconds_since_log = 0;
+		g_mesh_logged_this_minute = 0;
+		g_band_logged_this_minute = 0;
+		LogRemovals();
+	}
 
+	void DrainTimedRemovals()
+	{
+		if (g_queue.empty())
+			return;
+		const size_t removed_before = g_removed_total;
+		const auto start = Clock::now();
+		DrainQueue();
+		if (g_removed_total != removed_before)
+			g_drain_timing.Add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+	}
+
+	void OnTimer()
+	{
+		if (!g_settings_loaded || World() == nullptr)
+			return;
+		// The map name is only known once the world exists; pick the section then.
+		if (!g_map_known)
+			ApplyRules();
+
+		AdvanceCensus();
+		ReportRemovalInterval();
 		MeshTick();
-
-		if (!g_queue.empty())
-		{
-			const size_t removed_before = g_removed_total;
-			const auto start = Clock::now();
-			DrainQueue();
-			if (g_removed_total != removed_before)
-				g_drain_timing.Add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
-		}
+		DrainTimedRemovals();
 	}
 
 	// A creature found below the surface on two censuses is queued for removal like a block-area creature.
@@ -2228,6 +2332,7 @@ namespace
 	{
 		try
 		{
+			ReportAutoAreaSaveError();
 			OnTimer();
 		}
 		catch (const std::exception& exception)
@@ -2290,7 +2395,7 @@ namespace
 			auto& volumes = ZoneField<TArray<FLinkedZoneSpawnVolumeEntry>>(row.zone, "LinkedZoneSpawnVolumeEntries");
 			for (int v = 0; v < volumes.Num() && v < 64; ++v)
 			{
-				AActor* volume = reinterpret_cast<AActor*>(VolumeEntryAt(volumes, v).LinkedZoneSpawnVolume);
+				AActor* volume = ZoneSpawnVolumeAt(volumes, v);
 				if (volume == nullptr)
 					continue;
 				FVector origin{}, extent{};
@@ -3339,7 +3444,7 @@ namespace
 				auto& spawn_volumes = ZoneField<TArray<FLinkedZoneSpawnVolumeEntry>>(zone, "LinkedZoneSpawnVolumeEntries");
 				for (int v = 0; v < spawn_volumes.Num() && v < 64; ++v)
 				{
-					AActor* volume = reinterpret_cast<AActor*>(VolumeEntryAt(spawn_volumes, v).LinkedZoneSpawnVolume);
+					AActor* volume = ZoneSpawnVolumeAt(spawn_volumes, v);
 					if (volume == nullptr)
 						continue;
 					const Box box = bounds_of(volume);
@@ -3564,7 +3669,13 @@ namespace
 // Called by AsaApi when the plugin is loaded.
 extern "C" __declspec(dllexport) void Plugin_Init()
 {
+	if (g_game_thread.load())
+		return;
 	Log::Get().Init(PROJECT_NAME);
+	for (const char* name : { "FField.ClassPrivate", "FFieldClass.Name",
+	     "FObjectPropertyBase.PropertyClass", "FArrayProperty.Inner" })
+		GetAddress(static_cast<const void*>(nullptr), name);
+	GetAddress(std::string("TPersistentObjectPtr<FSoftObjectPath>.Get()"));
 
 	std::string error;
 	if (!ReloadSettings(error))
@@ -3598,11 +3709,14 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	AsaApi::GetCommands().AddRconCommand(kCmdList, &RconList);
 	AsaApi::GetCommands().AddRconCommand(kCmdRules, &RconRules);
 	AsaApi::GetCommands().AddOnTimerCallback(kTimerId, &SafeTimer);
+	g_game_thread.store(GetCurrentThreadId());
 }
 
 // Called by AsaApi when the plugin is unloaded.
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
+	if (!g_game_thread.exchange(0))
+		return;
 	AsaApi::GetCommands().RemoveOnTimerCallback(kTimerId);
 	AsaApi::GetCommands().RemoveConsoleCommand(kCmdReload);
 	AsaApi::GetCommands().RemoveConsoleCommand(kCmdList);
@@ -3628,4 +3742,5 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 		AsaApi::GetHooks().DisableHook(kHookZoneSpawn, reinterpret_cast<LPVOID>(&Hook_ANPCZoneManager_SpawnNPCs));
 		g_zone_hook_installed = false;
 	}
+	FinishAutoAreaSaves();
 }
