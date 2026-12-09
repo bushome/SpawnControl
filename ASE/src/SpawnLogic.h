@@ -15,6 +15,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <map>
+#include <tuple>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2260,6 +2261,39 @@ namespace SpawnControl
 	// Groups removals that lie within `reach` of a seed removal (3D), largest groups first; a group needs at
 	// least `min_count`. Each removal belongs to one group. Groups whose centre already lies in a block area
 	// are left out. O(n^2) in the points, run only for List, with the caller keeping n bounded.
+	// One spot from its member points: count, average position, a radius covering every member with a margin,
+	// classes by count (largest first) and the ground readings.
+	inline RepeatSpot MakeRepeatSpot(const std::vector<RemovalPoint>& points, const std::vector<size_t>& members)
+	{
+		RepeatSpot spot;
+		spot.count = static_cast<int>(members.size());
+		if (members.empty())
+			return spot;
+		std::map<int, int> by_class;
+		for (size_t m : members)
+		{
+			spot.x += points[m].x / members.size();
+			spot.y += points[m].y / members.size();
+			spot.z += points[m].z / members.size();
+			++by_class[points[m].class_index];
+			if (points[m].ground == GroundBelow::None)
+				++spot.ground_none;
+			else if (points[m].ground == GroundBelow::Found)
+				++(points[m].ground_below <= kGroundNear ? spot.ground_near : spot.ground_far);
+		}
+		double farthest = 0;
+		for (size_t m : members)
+		{
+			const double dx = points[m].x - spot.x, dy = points[m].y - spot.y, dz = points[m].z - spot.z;
+			farthest = (std::max)(farthest, std::sqrt(dx * dx + dy * dy + dz * dz));
+		}
+		spot.radius_foundations = (std::max)(5, static_cast<int>(std::ceil((farthest + 2 * kFoundation) / kFoundation)));
+		for (const auto& [c, n] : by_class)
+			spot.classes.emplace_back(n, c);
+		std::sort(spot.classes.rbegin(), spot.classes.rend());
+		return spot;
+	}
+
 	inline std::vector<RepeatSpot> FindRepeatSpots(const std::vector<RemovalPoint>& points, double reach, int min_count,
 		const std::vector<BlockArea>& existing, size_t max_spots)
 	{
@@ -2293,31 +2327,9 @@ namespace SpawnControl
 			if (best == points.size() || static_cast<int>(best_members.size()) < min_count)
 				break;
 
-			RepeatSpot spot;
-			spot.count = static_cast<int>(best_members.size());
-			std::map<int, int> by_class;
 			for (size_t m : best_members)
-			{
 				used[m] = true;
-				spot.x += points[m].x / best_members.size();
-				spot.y += points[m].y / best_members.size();
-				spot.z += points[m].z / best_members.size();
-				++by_class[points[m].class_index];
-				if (points[m].ground == GroundBelow::None)
-					++spot.ground_none;
-				else if (points[m].ground == GroundBelow::Found)
-					++(points[m].ground_below <= kGroundNear ? spot.ground_near : spot.ground_far);
-			}
-			double farthest = 0;
-			for (size_t m : best_members)
-			{
-				const double dx = points[m].x - spot.x, dy = points[m].y - spot.y, dz = points[m].z - spot.z;
-				farthest = (std::max)(farthest, std::sqrt(dx * dx + dy * dy + dz * dz));
-			}
-			spot.radius_foundations = (std::max)(5, static_cast<int>(std::ceil((farthest + 2 * kFoundation) / kFoundation)));
-			for (const auto& [c, n] : by_class)
-				spot.classes.emplace_back(n, c);
-			std::sort(spot.classes.rbegin(), spot.classes.rend());
+			RepeatSpot spot = MakeRepeatSpot(points, best_members);
 			if (BlockAreaAt(existing, spot.x, spot.y, spot.z) < 0)
 				spots.push_back(std::move(spot));
 			if (spots.size() >= max_spots)
@@ -2365,5 +2377,290 @@ namespace SpawnControl
 		if (!disabled_zones.empty())
 			out["DisableZones"] = disabled_zones;
 		return out;
+	}
+
+	// ------------------------------------------------------------------------------------------
+	// Spot report (SpawnControl.ExportSpots): the confirmed under-mesh removals since load, grouped into spots
+	// the same way as repeat spots, for map makers and their tools. Written as <Section>.spots.json and
+	// <Section>.spots.csv; the format is documented in docs/spot-report.md. Raise kSpotReportSchema when a
+	// field changes meaning or goes away; new fields alone keep the version.
+	// ------------------------------------------------------------------------------------------
+
+	constexpr int kSpotReportSchema = 1;
+	constexpr size_t kSpotEventsKept = 3000;
+
+	struct SpotEvent
+	{
+		RemovalPoint point;
+		std::string zone;     // the zone that spawned it, when traced; empty otherwise
+		int64_t time = 0;     // seconds since 1970-01-01 UTC
+	};
+
+	// "2026-12-08T22:09:05Z" for seconds since 1970-01-01 UTC.
+	inline std::string IsoTimeUtc(int64_t seconds)
+	{
+		int64_t days = seconds >= 0 ? seconds / 86400 : (seconds - 86399) / 86400;
+		const int64_t rest = seconds - days * 86400;
+		// Civil date from a day count (Howard Hinnant's days_from_civil, reversed).
+		days += 719468;
+		const int64_t era = (days >= 0 ? days : days - 146096) / 146097;
+		const int64_t day_of_era = days - era * 146097;
+		const int64_t year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+		const int64_t day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+		const int64_t shifted_month = (5 * day_of_year + 2) / 153;
+		const int64_t day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+		const int64_t month = shifted_month < 10 ? shifted_month + 3 : shifted_month - 9;
+		const int64_t year = year_of_era + era * 400 + (month <= 2 ? 1 : 0);
+		const auto two = [](int64_t value) { return (value < 10 ? "0" : "") + std::to_string(value); };
+		std::string year_text = std::to_string(year);
+		while (year_text.size() < 4)
+			year_text.insert(year_text.begin(), '0');
+		return year_text + "-" + two(month) + "-" + two(day) + "T" + two(rest / 3600) + ":" + two(rest % 3600 / 60) + ":" +
+			two(rest % 60) + "Z";
+	}
+
+	// A spot's id: its centre rounded to 1000 units (about 3.3 foundations), e.g. "38_270_-22". Repeated exports
+	// usually give a spot the same id; tools comparing exports should still match spots by distance.
+	inline std::string SpotId(double x, double y, double z)
+	{
+		const auto k = [](double v) { return std::to_string(static_cast<long long>(std::llround(v / 1000.0))); };
+		return k(x) + "_" + k(y) + "_" + k(z);
+	}
+
+	// One CSV field: quoted when it holds a comma, a quote or a line break.
+	inline std::string CsvField(std::string_view text)
+	{
+		if (text.find_first_of(",\"\r\n") == std::string_view::npos)
+			return std::string(text);
+		std::string out = "\"";
+		for (char ch : text)
+		{
+			if (ch == '"')
+				out += '"';
+			out += ch;
+		}
+		return out + "\"";
+	}
+
+	namespace detail
+	{
+		// Groups points exactly as FindRepeatSpots does (seed: the unused point with the most unused points within
+		// reach, the lowest index on a tie; group: those points), through a grid so thousands of points stay cheap.
+		// Every group of at least min_count, in the order they form.
+		inline std::vector<std::vector<size_t>> GroupRepeatPoints(const std::vector<RemovalPoint>& points, double reach,
+			int min_count)
+		{
+			std::vector<std::vector<size_t>> groups;
+			if (points.empty() || reach <= 0)
+				return groups;
+			using Cell = std::tuple<int64_t, int64_t, int64_t>;
+			const auto cell_of = [&](const RemovalPoint& p) {
+				return Cell{ static_cast<int64_t>(std::floor(p.x / reach)), static_cast<int64_t>(std::floor(p.y / reach)),
+					static_cast<int64_t>(std::floor(p.z / reach)) };
+			};
+			std::map<Cell, std::vector<size_t>> grid;
+			std::vector<Cell> cells(points.size());
+			for (size_t i = 0; i < points.size(); ++i)
+			{
+				cells[i] = cell_of(points[i]);
+				grid[cells[i]].push_back(i);
+			}
+			const double reach_squared = reach * reach;
+			std::vector<bool> used(points.size(), false);
+			const auto for_cells = [&](const Cell& centre, int64_t span, const auto& visit) {
+				const auto [cx, cy, cz] = centre;
+				for (int64_t dx = -span; dx <= span; ++dx)
+					for (int64_t dy = -span; dy <= span; ++dy)
+						for (int64_t dz = -span; dz <= span; ++dz)
+						{
+							const auto found = grid.find(Cell{ cx + dx, cy + dy, cz + dz });
+							if (found != grid.end())
+								for (size_t j : found->second)
+									visit(j);
+						}
+			};
+			const auto members_of = [&](size_t i) {
+				std::vector<size_t> out;
+				for_cells(cells[i], 1, [&](size_t j) {
+					const double dx = points[i].x - points[j].x, dy = points[i].y - points[j].y, dz = points[i].z - points[j].z;
+					if (!used[j] && dx * dx + dy * dy + dz * dz <= reach_squared)
+						out.push_back(j);
+				});
+				std::sort(out.begin(), out.end());
+				return out;
+			};
+			std::vector<size_t> count(points.size());
+			for (size_t i = 0; i < points.size(); ++i)
+				count[i] = members_of(i).size();
+			for (;;)
+			{
+				size_t best = points.size();
+				size_t best_count = 0;
+				for (size_t i = 0; i < points.size(); ++i)
+					if (!used[i] && count[i] > best_count)
+					{
+						best = i;
+						best_count = count[i];
+					}
+				if (best == points.size() || best_count < static_cast<size_t>((std::max)(min_count, 1)))
+					break;
+				std::vector<size_t> members = members_of(best);
+				for (size_t m : members)
+					used[m] = true;
+				groups.push_back(std::move(members));
+				// Only points within reach of a member lost neighbours: all within two cells of the seed.
+				for_cells(cells[best], 2, [&](size_t j) {
+					if (!used[j])
+						count[j] = members_of(j).size();
+				});
+			}
+			return groups;
+		}
+	}
+
+	struct SpotReportInput
+	{
+		std::string map;
+		std::string section;
+		int64_t now = 0;                           // seconds since 1970-01-01 UTC
+		std::vector<std::string> class_names;      // by class index
+		std::vector<std::string> class_paths;
+		std::vector<BlockArea> block_areas;        // the section's, manual and auto
+	};
+
+	struct SpotReport
+	{
+		nlohmann::json json;
+		std::string csv;
+		size_t spots = 0;
+		size_t removals_in_spots = 0;
+	};
+
+	inline SpotReport BuildSpotReport(const std::vector<SpotEvent>& events, const SpotReportInput& input, double reach, int min_count)
+	{
+		const auto class_name = [&](int c) {
+			return c >= 0 && static_cast<size_t>(c) < input.class_names.size() ? input.class_names[c] : std::string("?");
+		};
+		const auto class_path = [&](int c) {
+			return c >= 0 && static_cast<size_t>(c) < input.class_paths.size() ? input.class_paths[c] : std::string();
+		};
+		const auto whole = [](double v) { return static_cast<long long>(std::llround(v)); };
+
+		std::vector<RemovalPoint> points;
+		points.reserve(events.size());
+		for (const SpotEvent& event : events)
+			points.push_back(event.point);
+
+		SpotReport report;
+		nlohmann::json spots = nlohmann::json::array();
+		std::string csv = "id,x,y,z,radius_foundations,removals,classes,ground_near,ground_far,ground_none,ground_not_traced,"
+			"zones,zone_not_traced,first_seen,last_seen,block_area\n";
+		for (const std::vector<size_t>& members : detail::GroupRepeatPoints(points, reach, min_count))
+		{
+			const RepeatSpot spot = MakeRepeatSpot(points, members);
+			int64_t first = 0, last = 0;
+			int not_traced = 0, zone_not_traced = 0;
+			double nearest = -1, farthest = -1;
+			std::map<std::string, int> zones;
+			for (size_t m : members)
+			{
+				const SpotEvent& event = events[m];
+				first = first == 0 ? event.time : (std::min)(first, event.time);
+				last = (std::max)(last, event.time);
+				if (event.point.ground == GroundBelow::NotTraced)
+					++not_traced;
+				else if (event.point.ground == GroundBelow::Found)
+				{
+					nearest = nearest < 0 ? event.point.ground_below : (std::min)(nearest, event.point.ground_below);
+					farthest = (std::max)(farthest, event.point.ground_below);
+				}
+				if (event.zone.empty())
+					++zone_not_traced;
+				else
+					++zones[event.zone];
+			}
+			std::vector<std::pair<int, std::string>> zone_list;
+			for (const auto& [name, n] : zones)
+				zone_list.emplace_back(n, name);
+			std::stable_sort(zone_list.begin(), zone_list.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+			const int area = BlockAreaAt(input.block_areas, spot.x, spot.y, spot.z);
+			const std::string id = SpotId(spot.x, spot.y, spot.z);
+
+			nlohmann::json classes = nlohmann::json::array();
+			std::string class_text;
+			for (const auto& [n, c] : spot.classes)
+			{
+				classes.push_back({ { "class", class_name(c) }, { "path", class_path(c) }, { "count", n } });
+				class_text += (class_text.empty() ? "" : "; ") + class_name(c) + ":" + std::to_string(n);
+			}
+			nlohmann::json zone_json = nlohmann::json::array();
+			std::string zone_text;
+			for (const auto& [n, name] : zone_list)
+			{
+				zone_json.push_back({ { "zone", name }, { "count", n } });
+				zone_text += (zone_text.empty() ? "" : "; ") + name + ":" + std::to_string(n);
+			}
+			nlohmann::json ground{ { "near", spot.ground_near }, { "far", spot.ground_far }, { "none", spot.ground_none },
+				{ "not_traced", not_traced } };
+			ground["nearest_below"] = nearest < 0 ? nlohmann::json(nullptr) : nlohmann::json(whole(nearest));
+			ground["farthest_below"] = farthest < 0 ? nlohmann::json(nullptr) : nlohmann::json(whole(farthest));
+
+			nlohmann::json entry{ { "id", id }, { "location", { whole(spot.x), whole(spot.y), whole(spot.z) } },
+				{ "radius_foundations", spot.radius_foundations }, { "removals", spot.count }, { "classes", classes },
+				{ "ground", ground }, { "zones", zone_json }, { "zone_not_traced", zone_not_traced },
+				{ "first_seen", IsoTimeUtc(first) }, { "last_seen", IsoTimeUtc(last) } };
+			entry["block_area"] = area < 0 ? nlohmann::json(nullptr) : nlohmann::json(input.block_areas[area].name);
+			entry["block_area_auto"] = area >= 0 && input.block_areas[area].is_auto;
+			spots.push_back(std::move(entry));
+
+			csv += CsvField(id) + "," + std::to_string(whole(spot.x)) + "," + std::to_string(whole(spot.y)) + "," +
+				std::to_string(whole(spot.z)) + "," + std::to_string(spot.radius_foundations) + "," + std::to_string(spot.count) + "," +
+				CsvField(class_text) + "," + std::to_string(spot.ground_near) + "," + std::to_string(spot.ground_far) + "," +
+				std::to_string(spot.ground_none) + "," + std::to_string(not_traced) + "," + CsvField(zone_text) + "," +
+				std::to_string(zone_not_traced) + "," + IsoTimeUtc(first) + "," + IsoTimeUtc(last) + "," +
+				CsvField(area < 0 ? std::string() : input.block_areas[area].name) + "\n";
+			++report.spots;
+			report.removals_in_spots += members.size();
+		}
+
+		nlohmann::json areas = nlohmann::json::array();
+		for (const BlockArea& area : input.block_areas)
+		{
+			int inside = 0;
+			for (const RemovalPoint& p : points)
+			{
+				const double dx = p.x - area.x, dy = p.y - area.y, dz = area.has_z ? p.z - area.z : 0.0;
+				if (dx * dx + dy * dy + dz * dz <= area.radius * area.radius)
+					++inside;
+			}
+			nlohmann::json location = nlohmann::json::array({ whole(area.x), whole(area.y) });
+			if (area.has_z)
+				location.push_back(whole(area.z));
+			areas.push_back({ { "name", area.name }, { "location", location },
+				{ "radius_foundations", static_cast<int>(std::llround(area.radius / kFoundation)) }, { "auto", area.is_auto },
+				{ "removals_inside", inside } });
+		}
+
+		int64_t first = 0, last = 0;
+		for (const SpotEvent& event : events)
+		{
+			first = first == 0 ? event.time : (std::min)(first, event.time);
+			last = (std::max)(last, event.time);
+		}
+		report.json = { { "schema", kSpotReportSchema }, { "map", input.map }, { "section", input.section },
+			{ "generated", IsoTimeUtc(input.now) }, { "units", "Unreal units; 1 foundation = 300" },
+			{ "spot_reach_foundations", static_cast<int>(std::llround(reach / kFoundation)) }, { "spot_min_removals", min_count },
+			{ "removals", events.size() }, { "removals_in_spots", report.removals_in_spots },
+			{ "removals_kept", kSpotEventsKept }, { "spots", spots }, { "block_areas", areas } };
+		report.json["first_removal"] = events.empty() ? nlohmann::json(nullptr) : nlohmann::json(IsoTimeUtc(first));
+		report.json["last_removal"] = events.empty() ? nlohmann::json(nullptr) : nlohmann::json(IsoTimeUtc(last));
+		report.csv = std::move(csv);
+		return report;
+	}
+
+	inline std::string SpotReportFileName(const std::string& section, const std::string& extension)
+	{
+		return section + ".spots." + extension;
 	}
 }

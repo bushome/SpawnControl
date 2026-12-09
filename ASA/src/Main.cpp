@@ -74,6 +74,7 @@ namespace
 	const char* const kCmdMeshHere = "SpawnControl.MeshHere";
 	const char* const kCmdZones = "SpawnControl.Zones";
 	const char* const kCmdRules = "SpawnControl.Rules";
+	const char* const kCmdExportSpots = "SpawnControl.ExportSpots";
 	const char* const kTimerId = "SpawnControl.Timer";
 	const char* const kHookEntry = "ANPCZoneManager.IsValidNPCEntry(FNPCSpawnEntry&)";
 	const char* const kHookBeginPlay = "APrimalDinoCharacter.BeginPlay()";
@@ -325,6 +326,8 @@ namespace
 	std::deque<RemovalPoint> g_mesh_removal_points;     // where under-mesh removals happened, newest last
 	std::deque<RemovalPoint> g_mesh_suspect_points;     // where suspects were found (not overlapping), newest last
 	constexpr size_t kRemovalPointsKept = 1500;
+	// Every confirmed under-mesh removal since load, for SpawnControl.ExportSpots. Not trimmed by new block areas.
+	std::deque<SpotEvent> g_spot_events;
 	constexpr uint32_t kMeshStrikeCensuses = 30;          // a first "below" is kept this many censuses for its second
 	constexpr double kRepeatSpotReach = 10 * kFoundation;
 	constexpr int kRepeatSpotMinimum = 3;
@@ -2140,7 +2143,23 @@ namespace
 	}
 
 	// A creature found below the surface on two censuses is queued for removal like a block-area creature.
-	void RemoveUnderMesh(APrimalDinoCharacter* dino, int class_index, const FVector& location)
+	// Notes a confirmed under-mesh removal for the spot report, with the zone that spawned it when traced.
+	void RecordSpotEvent(int class_index, const FVector& location, GroundBelow ground, double ground_below, uint64_t key)
+	{
+		SpotEvent event;
+		event.point = { static_cast<double>(location.X), static_cast<double>(location.Y), static_cast<double>(location.Z), class_index,
+			ground, ground_below };
+		const auto origin = g_creature_zone.find(key);
+		if (origin != g_creature_zone.end() && origin->second.zone != nullptr)
+			event.zone = ObjectName(origin->second.zone);
+		event.time = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+		g_spot_events.push_back(std::move(event));
+		if (g_spot_events.size() > kSpotEventsKept)
+			g_spot_events.pop_front();
+	}
+
+	void RemoveUnderMesh(APrimalDinoCharacter* dino, int class_index, const FVector& location, GroundBelow ground, double ground_below,
+		uint64_t key)
 	{
 		size_t queued = 0;
 		if (Enqueue(dino, class_index, false, true, true))
@@ -2176,6 +2195,7 @@ namespace
 		g_mesh_removal_points.push_back({ static_cast<double>(location.X), static_cast<double>(location.Y), static_cast<double>(location.Z), class_index });
 		if (g_mesh_removal_points.size() > kRemovalPointsKept)
 			g_mesh_removal_points.pop_front();
+		RecordSpotEvent(class_index, location, ground, ground_below, key);
 		if (!g_settings.log_removals)
 			return;
 		if (g_mesh_logged_this_minute >= kMeshLogsPerMinute)
@@ -2289,7 +2309,7 @@ namespace
 			}
 			if (confirmed)
 			{
-				RemoveUnderMesh(dino, candidate.class_index, location);
+				RemoveUnderMesh(dino, candidate.class_index, location, ground, ground_below, key);
 				NoteMeshZoneRemoval(key, location);
 			}
 			if (!under || !g_mesh_reported.insert(key).second)
@@ -2889,6 +2909,63 @@ namespace
 	}
 
 	// Rules: what this server is actually running with, each map value marked as its own or from Default.
+	// SpawnControl.ExportSpots: writes <Section>.spots.json and <Section>.spots.csv to the SharedConfig folder.
+	std::string ExportSpotsText()
+	{
+		if (!g_settings_loaded || g_rules == nullptr)
+			return "No map section is in use; nothing to export.\n";
+		if (g_settings.auto_folder.empty())
+			return "ExportSpots needs a SharedConfig folder to write the report in.\n";
+		// Servers sharing Default would overwrite each other's report: name it after the map then.
+		const std::string base = g_rules == &g_settings.default_rules ? g_map_name : g_rules->name;
+		SpotReportInput input;
+		input.map = g_map_name;
+		input.section = g_rules->name;
+		input.now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+		for (const ClassEntry& entry : g_classes)
+		{
+			input.class_names.push_back(entry.info.short_name);
+			input.class_paths.push_back(entry.info.path);
+		}
+		input.block_areas = g_rules->block_areas;
+		const std::vector<SpotEvent> events(g_spot_events.begin(), g_spot_events.end());
+		const SpotReport report = BuildSpotReport(events, input, kRepeatSpotReach, kRepeatSpotMinimum);
+
+		const std::filesystem::path folder = SpawnControl::detail::PathFromUtf8(g_settings.auto_folder);
+		const std::filesystem::path json_path = folder / SpawnControl::detail::PathFromUtf8(SpotReportFileName(base, "json"));
+		const std::filesystem::path csv_path = folder / SpawnControl::detail::PathFromUtf8(SpotReportFileName(base, "csv"));
+		const auto write = [](const std::filesystem::path& path, const std::string& text) {
+			auto temporary_path = path;
+			temporary_path += ".tmp";
+			{
+				std::ofstream file(temporary_path, std::ios::binary | std::ios::trunc);
+				file << text;
+				file.close();
+				if (!file)
+					throw std::runtime_error("write failed for " + SpawnControl::detail::Utf8FromPath(temporary_path));
+			}
+			std::filesystem::rename(temporary_path, path);
+		};
+		try
+		{
+			write(json_path, report.json.dump(2) + "\n");
+			write(csv_path, report.csv);
+		}
+		catch (const std::exception& error)
+		{
+			PluginLog()->error("ExportSpots: {}", error.what());
+			return std::string("Could not write the spot report: ") + error.what() + "\n";
+		}
+		std::ostringstream out;
+		out << "Spot report: " << report.spots << " spots (" << report.removals_in_spots << " of " << events.size()
+			<< " under-mesh removals since load) and " << g_rules->block_areas.size() << " block areas, written to "
+			<< SpawnControl::detail::Utf8FromPath(json_path) << " and " << SpotReportFileName(base, "csv") << "\n";
+		if (events.size() >= kSpotEventsKept)
+			out << "Only the newest " << kSpotEventsKept << " removals are kept.\n";
+		PluginLog()->info("{}", out.str().substr(0, out.str().size() - 1));
+		return out.str();
+	}
+
 	std::string RulesText()
 	{
 		std::ostringstream out;
@@ -3658,6 +3735,20 @@ namespace
 		}
 	}
 
+	void ConsoleExportSpots(APlayerController* controller, FString*, bool)
+	{
+		if (AShooterPlayerController* admin = AdminFrom(controller))
+		{
+			const std::string text = ExportSpotsText();
+			SendAdmin(admin, text, text.find("Could not") == std::string::npos);
+		}
+	}
+
+	void RconExportSpots(RCONClientConnection* connection, RCONPacket* packet, UWorld*)
+	{
+		RconReply(connection, packet, ExportSpotsText());
+	}
+
 	void RconRules(RCONClientConnection* connection, RCONPacket* packet, UWorld*)
 	{
 		const std::string text = RulesText();
@@ -3705,9 +3796,11 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	AsaApi::GetCommands().AddConsoleCommand(kCmdMeshHere, &ConsoleMeshHere);
 	AsaApi::GetCommands().AddConsoleCommand(kCmdZones, &ConsoleZones);
 	AsaApi::GetCommands().AddConsoleCommand(kCmdRules, &ConsoleRules);
+	AsaApi::GetCommands().AddConsoleCommand(kCmdExportSpots, &ConsoleExportSpots);
 	AsaApi::GetCommands().AddRconCommand(kCmdReload, &RconReload);
 	AsaApi::GetCommands().AddRconCommand(kCmdList, &RconList);
 	AsaApi::GetCommands().AddRconCommand(kCmdRules, &RconRules);
+	AsaApi::GetCommands().AddRconCommand(kCmdExportSpots, &RconExportSpots);
 	AsaApi::GetCommands().AddOnTimerCallback(kTimerId, &SafeTimer);
 	g_game_thread.store(GetCurrentThreadId());
 }
@@ -3723,9 +3816,11 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 	AsaApi::GetCommands().RemoveConsoleCommand(kCmdMeshHere);
 	AsaApi::GetCommands().RemoveConsoleCommand(kCmdZones);
 	AsaApi::GetCommands().RemoveConsoleCommand(kCmdRules);
+	AsaApi::GetCommands().RemoveConsoleCommand(kCmdExportSpots);
 	AsaApi::GetCommands().RemoveRconCommand(kCmdReload);
 	AsaApi::GetCommands().RemoveRconCommand(kCmdList);
 	AsaApi::GetCommands().RemoveRconCommand(kCmdRules);
+	AsaApi::GetCommands().RemoveRconCommand(kCmdExportSpots);
 
 	if (g_entry_hook_installed)
 	{

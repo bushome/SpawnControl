@@ -685,6 +685,88 @@ static void TestRepeatSpots()
 	CHECK(RepeatSpotGround(mixed[0]) == "ground below: 2 within 1 fdn, 1 farther, 1 none");
 }
 
+static void TestSpotReport()
+{
+	CHECK(IsoTimeUtc(0) == "1970-01-01T00:00:00Z");
+	CHECK(IsoTimeUtc(951868800) == "2000-03-01T00:00:00Z");
+	CHECK(IsoTimeUtc(1796046861) == "2026-11-30T13:54:21Z");
+	CHECK(CsvField("plain") == "plain");
+	CHECK(CsvField("a,b") == "\"a,b\"");
+	CHECK(CsvField("say \"hi\"") == "\"say \"\"hi\"\"\"");
+	CHECK(SpotId(37844, 270318, -22406) == "38_270_-22");
+
+	// The grid grouping forms the same groups as FindRepeatSpots, on scattered and clustered points.
+	std::vector<RemovalPoint> points;
+	uint32_t seed = 12345;
+	const auto next = [&]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+	for (int i = 0; i < 400; ++i)
+	{
+		const double cx = static_cast<double>(next() % 8) * 20000, cy = static_cast<double>(next() % 8) * 20000;
+		points.push_back({ cx + static_cast<double>(next() % 9000), cy + static_cast<double>(next() % 9000),
+			static_cast<double>(next() % 3000), static_cast<int>(next() % 4) });
+	}
+	const std::vector<RepeatSpot> slow = FindRepeatSpots(points, 3000, 3, {}, 100000);
+	const std::vector<std::vector<size_t>> groups = SpawnControl::detail::GroupRepeatPoints(points, 3000, 3);
+	CHECK(slow.size() == groups.size() && !groups.empty());
+	bool same = slow.size() == groups.size();
+	for (size_t g = 0; same && g < groups.size(); ++g)
+	{
+		const RepeatSpot fast = MakeRepeatSpot(points, groups[g]);
+		same = fast.count == slow[g].count && std::abs(fast.x - slow[g].x) < 0.001 && std::abs(fast.z - slow[g].z) < 0.001 &&
+			fast.classes == slow[g].classes;
+	}
+	CHECK(same);
+
+	// A report: one spot of 4 with two zones and ground readings, inside a block area, plus a lone removal.
+	std::vector<SpotEvent> events;
+	const auto add = [&](double x, int c, GroundBelow ground, double below, const std::string& zone, int64_t time) {
+		SpotEvent event;
+		event.point = { x, 2000, -500, c, ground, below };
+		event.zone = zone;
+		event.time = time;
+		events.push_back(event);
+	};
+	add(1000, 0, GroundBelow::Found, 120, "Zone_A", 1796000000);
+	add(1100, 0, GroundBelow::Found, 900, "Zone_A", 1796000100);
+	add(1200, 1, GroundBelow::None, 0, "Zone_B", 1796000200);
+	add(1300, 0, GroundBelow::NotTraced, 0, "", 1796000300);
+	add(90000, 0, GroundBelow::NotTraced, 0, "Zone_C", 1796000400);
+	SpotReportInput input;
+	input.map = "TheIsland";
+	input.section = "TestServer";
+	input.now = 1796046861;
+	input.class_names = { "Bat_Character_BP_C", "SpiderS_Character_BP_C" };
+	input.class_paths = { "/Game/Bat.Bat_C", "/Game/Spider.Spider_C" };
+	BlockArea area;
+	area.name = "Auto 1 Bat_Character_BP_C";
+	area.x = 1150; area.y = 2000; area.z = -500; area.has_z = true; area.radius = 1500; area.is_auto = true;
+	input.block_areas = { area };
+	const SpotReport report = BuildSpotReport(events, input, 3000, 3);
+	CHECK(report.spots == 1 && report.removals_in_spots == 4);
+	const nlohmann::json& json = report.json;
+	CHECK(json["schema"] == kSpotReportSchema && json["map"] == "TheIsland" && json["section"] == "TestServer");
+	CHECK(json["removals"] == 5 && json["generated"] == "2026-11-30T13:54:21Z");
+	CHECK(json["first_removal"] == "2026-11-30T00:53:20Z");
+	const nlohmann::json& spot = json["spots"][0];
+	CHECK(spot["removals"] == 4 && spot["classes"][0]["class"] == "Bat_Character_BP_C" && spot["classes"][0]["count"] == 3);
+	CHECK(spot["classes"][0]["path"] == "/Game/Bat.Bat_C");
+	CHECK(spot["ground"]["near"] == 1 && spot["ground"]["far"] == 1 && spot["ground"]["none"] == 1 && spot["ground"]["not_traced"] == 1);
+	CHECK(spot["ground"]["nearest_below"] == 120 && spot["ground"]["farthest_below"] == 900);
+	CHECK(spot["zones"][0]["zone"] == "Zone_A" && spot["zones"][0]["count"] == 2 && spot["zone_not_traced"] == 1);
+	CHECK(spot["first_seen"] == "2026-11-30T00:53:20Z" && spot["last_seen"] == "2026-11-30T00:58:20Z");
+	CHECK(spot["block_area"] == "Auto 1 Bat_Character_BP_C" && spot["block_area_auto"] == true);
+	CHECK(json["block_areas"].size() == 1 && json["block_areas"][0]["removals_inside"] == 4);
+	CHECK(report.csv.rfind("id,x,y,z,", 0) == 0);
+	CHECK(report.csv.find("\nTestServer") == std::string::npos);
+	CHECK(report.csv.find(",Bat_Character_BP_C:3; SpiderS_Character_BP_C:1,") != std::string::npos);
+	CHECK(report.csv.find(",Zone_A:2; Zone_B:1,1,") != std::string::npos);
+	CHECK(std::count(report.csv.begin(), report.csv.end(), '\n') == 2);
+
+	const SpotReport empty = BuildSpotReport({}, input, 3000, 3);
+	CHECK(empty.spots == 0 && empty.json["first_removal"].is_null() && empty.json["block_areas"][0]["removals_inside"] == 0);
+	CHECK(SpotReportFileName("TestServer", "csv") == "TestServer.spots.csv");
+}
+
 static void TestOverOnSpawn()
 {
 	std::vector<GroupRule> groups(1);
@@ -1265,6 +1347,7 @@ int main(int argc, char** argv)
 	TestConfigChecks();
 	TestUnderMesh();
 	TestRepeatSpots();
+	TestSpotReport();
 	TestOverOnSpawn();
 	TestIsFull();
 	TestRefresh();

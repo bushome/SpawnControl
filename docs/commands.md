@@ -2,7 +2,7 @@
 
 [Back to the docs index](README.md)
 
-Use `cheat SpawnControl.List` in the admin console. `List`, `Rules` and `Reload` also work over RCON.
+Use `cheat SpawnControl.List` in the admin console. `List`, `Rules`, `Reload` and `ExportSpots` also work over RCON.
 `MeshHere` and `Zones` need a player position and are console only.
 
 | Command | Side | What it does |
@@ -14,6 +14,7 @@ Use `cheat SpawnControl.List` in the admin console. `List`, `Rules` and `Reload`
 | `SpawnControl.Rules` | both | What this server is running with: the section and why it was picked, every file read, the General settings, then one line per map value saying whether it is the section's own or from `Default`, e.g. `UnderMesh.ChecksPerSecond = 40  (map; default 20)` or `Limit.Dodo_Character_BP_C removed  (map; default 250)`. |
 | `SpawnControl.Reload` | both | Re-reads `config.json` (and the shared file or folder it points to). A broken file keeps the old settings and reports the error. Live counts carry over, so limits keep holding without waiting for a census: classes that already had a rule keep their count, newly ruled classes start from the last census. |
 | `SpawnControl.MeshHere [foundations]` | both | Runs the game's under-mesh test right now on every creature within that many foundations of you (default 30, up to 200), whatever its state, and lists each one, under first, then nearest first: class, distance, height difference, wild/mission/summoned/tamed, awake or in stasis, the result (`UNDER (overlapping)`, `UNDER (below)` or `clear`) with what the test hit, and the hit and ground heights. For checking suspects and finding misses. See [Under-mesh](under-mesh.md#reading-suspects). |
+| `SpawnControl.ExportSpots` | both | Writes the spot report, `<Section>.spots.json` and `.csv`, to the SharedConfig folder: where under-mesh removals keep happening, with classes, ground readings and spawn zones. See [Spot report](spot-report.md). |
 | `SpawnControl.Zones [foundations] [text]` | ASA | Spawn zones near you, for zones that spawn too little. See [Zones and spawn points](zones-and-spawn-points.md#diagnosing-a-zone-spawncontrolzones). |
 
 ## Reading `SpawnControl.List`

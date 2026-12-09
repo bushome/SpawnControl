@@ -87,6 +87,10 @@ ground or cave next to it. A zone that also spawns where creatures belong keeps 
 to be stopped. Only creatures spawned after the first census are traced, so it starts counting as the zones
 respawn. The log names each stopped zone and `List verbose` lists them; a reload starts over.
 
+
+To hand the spots to a map maker, `SpawnControl.ExportSpots` writes them with their classes, ground readings
+and spawn zones as JSON and CSV; see [Spot report](spot-report.md).
+
 ## BlockAreas
 
 ```json
