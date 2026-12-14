@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "SpawnLogic.h"
+#include "PluginGuards.h"
 
 #ifndef PROJECT_NAME
 #define PROJECT_NAME "SpawnControl"
@@ -2929,6 +2930,28 @@ namespace
 		PluginLog()->info("Rules:\n{}", text);
 		RconReply(connection, packet, text);
 	}
+	// Everything registered with the API (PluginGuards.h). Plugin_Unload destroys it, which removes the
+	// commands and the timer first, then the hooks. The g_*_hook_installed flags mirror the hook guards.
+	struct Registrations
+	{
+		std::vector<PluginGuards::HookGuard> hooks;
+		std::vector<PluginGuards::Registration> commands; // console + RCON commands and the timer
+	};
+	std::unique_ptr<Registrations> g_registrations;
+
+	// Installs a hook the plugin can run without: returns an empty guard if SetHook fails.
+	template <class Detour, class Original>
+	PluginGuards::HookGuard TryHook(const char* name, Detour detour, Original** original)
+	{
+		try
+		{
+			return PluginGuards::HookGuard(name, detour, original);
+		}
+		catch (const std::exception&)
+		{
+			return {};
+		}
+	}
 } // namespace
 
 // Called by ArkServerApi when the plugin is loaded.
@@ -2943,61 +2966,42 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 		PluginLog()->error("Nothing is limited until config.json is fixed and {} is run", kCmdReload);
 	}
 
-	g_entry_hook_installed = ArkApi::GetHooks().SetHook(kHookEntry,
-		reinterpret_cast<LPVOID>(&Hook_ANPCZoneManager_IsValidNPCEntry), &ANPCZoneManager_IsValidNPCEntry_original);
+	g_registrations = std::make_unique<Registrations>();
+	auto& hooks = g_registrations->hooks;
+	hooks.push_back(TryHook(kHookEntry, &Hook_ANPCZoneManager_IsValidNPCEntry, &ANPCZoneManager_IsValidNPCEntry_original));
+	g_entry_hook_installed = hooks.back().Installed();
 	if (!g_entry_hook_installed)
 		PluginLog()->error("Could not hook {}; zones will keep spawning full classes for the queue to remove", kHookEntry);
 
-	g_hook_installed = ArkApi::GetHooks().SetHook(kHookBeginPlay,
-		reinterpret_cast<LPVOID>(&Hook_APrimalDinoCharacter_BeginPlay), &APrimalDinoCharacter_BeginPlay_original);
+	hooks.push_back(TryHook(kHookBeginPlay, &Hook_APrimalDinoCharacter_BeginPlay, &APrimalDinoCharacter_BeginPlay_original));
+	g_hook_installed = hooks.back().Installed();
 	if (!g_hook_installed)
 		PluginLog()->error("Could not hook {}; only the census will enforce limits", kHookBeginPlay);
 
-	g_zone_hook_installed = ArkApi::GetHooks().SetHook(kHookZoneSpawn,
-		reinterpret_cast<LPVOID>(&Hook_ANPCZoneManager_SpawnNPCs), &ANPCZoneManager_SpawnNPCs_original);
+	hooks.push_back(TryHook(kHookZoneSpawn, &Hook_ANPCZoneManager_SpawnNPCs, &ANPCZoneManager_SpawnNPCs_original));
+	g_zone_hook_installed = hooks.back().Installed();
 	if (!g_zone_hook_installed)
 		PluginLog()->error("Could not hook {}; summoned creatures cannot be told apart and are limited like the rest",
 			kHookZoneSpawn);
 
-	ArkApi::GetCommands().AddConsoleCommand(kCmdReload, &ConsoleReload);
-	ArkApi::GetCommands().AddConsoleCommand(kCmdList, &ConsoleList);
-	ArkApi::GetCommands().AddConsoleCommand(kCmdMeshHere, &ConsoleMeshHere);
-	ArkApi::GetCommands().AddConsoleCommand(kCmdRules, &ConsoleRules);
-	ArkApi::GetCommands().AddConsoleCommand(kCmdExportSpots, &ConsoleExportSpots);
-	ArkApi::GetCommands().AddRconCommand(kCmdReload, &RconReload);
-	ArkApi::GetCommands().AddRconCommand(kCmdList, &RconList);
-	ArkApi::GetCommands().AddRconCommand(kCmdRules, &RconRules);
-	ArkApi::GetCommands().AddRconCommand(kCmdExportSpots, &RconExportSpots);
-	ArkApi::GetCommands().AddOnTimerCallback(kTimerId, &SafeTimer);
+	auto& commands = g_registrations->commands;
+	commands.push_back(PluginGuards::ConsoleCommand(kCmdReload, &ConsoleReload));
+	commands.push_back(PluginGuards::ConsoleCommand(kCmdList, &ConsoleList));
+	commands.push_back(PluginGuards::ConsoleCommand(kCmdMeshHere, &ConsoleMeshHere));
+	commands.push_back(PluginGuards::ConsoleCommand(kCmdRules, &ConsoleRules));
+	commands.push_back(PluginGuards::ConsoleCommand(kCmdExportSpots, &ConsoleExportSpots));
+	commands.push_back(PluginGuards::RconCommand(kCmdReload, &RconReload));
+	commands.push_back(PluginGuards::RconCommand(kCmdList, &RconList));
+	commands.push_back(PluginGuards::RconCommand(kCmdRules, &RconRules));
+	commands.push_back(PluginGuards::RconCommand(kCmdExportSpots, &RconExportSpots));
+	commands.push_back(PluginGuards::TimerCallback(kTimerId, &SafeTimer));
 }
 
 // Called by ArkServerApi when the plugin is unloaded.
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
-	ArkApi::GetCommands().RemoveOnTimerCallback(kTimerId);
-	ArkApi::GetCommands().RemoveConsoleCommand(kCmdReload);
-	ArkApi::GetCommands().RemoveConsoleCommand(kCmdList);
-	ArkApi::GetCommands().RemoveConsoleCommand(kCmdMeshHere);
-	ArkApi::GetCommands().RemoveConsoleCommand(kCmdRules);
-	ArkApi::GetCommands().RemoveConsoleCommand(kCmdExportSpots);
-	ArkApi::GetCommands().RemoveRconCommand(kCmdReload);
-	ArkApi::GetCommands().RemoveRconCommand(kCmdList);
-	ArkApi::GetCommands().RemoveRconCommand(kCmdRules);
-	ArkApi::GetCommands().RemoveRconCommand(kCmdExportSpots);
-
-	if (g_entry_hook_installed)
-	{
-		ArkApi::GetHooks().DisableHook(kHookEntry, reinterpret_cast<LPVOID>(&Hook_ANPCZoneManager_IsValidNPCEntry));
-		g_entry_hook_installed = false;
-	}
-	if (g_hook_installed)
-	{
-		ArkApi::GetHooks().DisableHook(kHookBeginPlay, reinterpret_cast<LPVOID>(&Hook_APrimalDinoCharacter_BeginPlay));
-		g_hook_installed = false;
-	}
-	if (g_zone_hook_installed)
-	{
-		ArkApi::GetHooks().DisableHook(kHookZoneSpawn, reinterpret_cast<LPVOID>(&Hook_ANPCZoneManager_SpawnNPCs));
-		g_zone_hook_installed = false;
-	}
+	g_registrations.reset(); // removes the timer and commands, then disables the hooks that installed
+	g_entry_hook_installed = false;
+	g_hook_installed = false;
+	g_zone_hook_installed = false;
 }

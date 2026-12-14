@@ -10,6 +10,7 @@
     <ClCompile Include="src\Main.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\PluginGuards.h" />
     <ClInclude Include="src\SpawnLogic.h" />
   </ItemGroup>
   <ItemGroup>

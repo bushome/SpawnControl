@@ -48,6 +48,7 @@
 #include <vector>
 
 #include "SpawnLogic.h"
+#include "PluginGuards.h"
 
 #ifndef PROJECT_NAME
 #define PROJECT_NAME "SpawnControl"
@@ -3755,6 +3756,28 @@ namespace
 		PluginLog()->info("Rules:\n{}", text);
 		RconReply(connection, packet, text);
 	}
+	// Everything registered with the API (PluginGuards.h). Plugin_Unload destroys it, which removes the
+	// commands and the timer first, then the hooks. The g_*_hook_installed flags mirror the hook guards.
+	struct Registrations
+	{
+		std::vector<PluginGuards::HookGuard> hooks;
+		std::vector<PluginGuards::Registration> commands; // console + RCON commands and the timer
+	};
+	std::unique_ptr<Registrations> g_registrations;
+
+	// Installs a hook the plugin can run without: returns an empty guard if SetHook fails.
+	template <class Detour, class Original>
+	PluginGuards::HookGuard TryHook(const char* name, Detour detour, Original** original)
+	{
+		try
+		{
+			return PluginGuards::HookGuard(name, detour, original);
+		}
+		catch (const std::exception&)
+		{
+			return {};
+		}
+	}
 } // namespace
 
 // Called by AsaApi when the plugin is loaded.
@@ -3775,33 +3798,36 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 		PluginLog()->error("Nothing is limited until config.json is fixed and {} is run", kCmdReload);
 	}
 
-	g_entry_hook_installed = AsaApi::GetHooks().SetHook(kHookEntry,
-		reinterpret_cast<LPVOID>(&Hook_ANPCZoneManager_IsValidNPCEntry), &ANPCZoneManager_IsValidNPCEntry_original);
+	g_registrations = std::make_unique<Registrations>();
+	auto& hooks = g_registrations->hooks;
+	hooks.push_back(TryHook(kHookEntry, &Hook_ANPCZoneManager_IsValidNPCEntry, &ANPCZoneManager_IsValidNPCEntry_original));
+	g_entry_hook_installed = hooks.back().Installed();
 	if (!g_entry_hook_installed)
 		PluginLog()->error("Could not hook {}; zones will keep spawning full classes for the queue to remove", kHookEntry);
 
-	g_hook_installed = AsaApi::GetHooks().SetHook(kHookBeginPlay,
-		reinterpret_cast<LPVOID>(&Hook_APrimalDinoCharacter_BeginPlay), &APrimalDinoCharacter_BeginPlay_original);
+	hooks.push_back(TryHook(kHookBeginPlay, &Hook_APrimalDinoCharacter_BeginPlay, &APrimalDinoCharacter_BeginPlay_original));
+	g_hook_installed = hooks.back().Installed();
 	if (!g_hook_installed)
 		PluginLog()->error("Could not hook {}; only the census will enforce limits", kHookBeginPlay);
 
-	g_zone_hook_installed = AsaApi::GetHooks().SetHook(kHookZoneSpawn,
-		reinterpret_cast<LPVOID>(&Hook_ANPCZoneManager_SpawnNPCs), &ANPCZoneManager_SpawnNPCs_original);
+	hooks.push_back(TryHook(kHookZoneSpawn, &Hook_ANPCZoneManager_SpawnNPCs, &ANPCZoneManager_SpawnNPCs_original));
+	g_zone_hook_installed = hooks.back().Installed();
 	if (!g_zone_hook_installed)
 		PluginLog()->error("Could not hook {}; summoned creatures cannot be told apart and are limited like the rest",
 			kHookZoneSpawn);
 
-	AsaApi::GetCommands().AddConsoleCommand(kCmdReload, &ConsoleReload);
-	AsaApi::GetCommands().AddConsoleCommand(kCmdList, &ConsoleList);
-	AsaApi::GetCommands().AddConsoleCommand(kCmdMeshHere, &ConsoleMeshHere);
-	AsaApi::GetCommands().AddConsoleCommand(kCmdZones, &ConsoleZones);
-	AsaApi::GetCommands().AddConsoleCommand(kCmdRules, &ConsoleRules);
-	AsaApi::GetCommands().AddConsoleCommand(kCmdExportSpots, &ConsoleExportSpots);
-	AsaApi::GetCommands().AddRconCommand(kCmdReload, &RconReload);
-	AsaApi::GetCommands().AddRconCommand(kCmdList, &RconList);
-	AsaApi::GetCommands().AddRconCommand(kCmdRules, &RconRules);
-	AsaApi::GetCommands().AddRconCommand(kCmdExportSpots, &RconExportSpots);
-	AsaApi::GetCommands().AddOnTimerCallback(kTimerId, &SafeTimer);
+	auto& commands = g_registrations->commands;
+	commands.push_back(PluginGuards::ConsoleCommand(kCmdReload, &ConsoleReload));
+	commands.push_back(PluginGuards::ConsoleCommand(kCmdList, &ConsoleList));
+	commands.push_back(PluginGuards::ConsoleCommand(kCmdMeshHere, &ConsoleMeshHere));
+	commands.push_back(PluginGuards::ConsoleCommand(kCmdZones, &ConsoleZones));
+	commands.push_back(PluginGuards::ConsoleCommand(kCmdRules, &ConsoleRules));
+	commands.push_back(PluginGuards::ConsoleCommand(kCmdExportSpots, &ConsoleExportSpots));
+	commands.push_back(PluginGuards::RconCommand(kCmdReload, &RconReload));
+	commands.push_back(PluginGuards::RconCommand(kCmdList, &RconList));
+	commands.push_back(PluginGuards::RconCommand(kCmdRules, &RconRules));
+	commands.push_back(PluginGuards::RconCommand(kCmdExportSpots, &RconExportSpots));
+	commands.push_back(PluginGuards::TimerCallback(kTimerId, &SafeTimer));
 	g_game_thread.store(GetCurrentThreadId());
 }
 
@@ -3810,32 +3836,9 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 {
 	if (!g_game_thread.exchange(0))
 		return;
-	AsaApi::GetCommands().RemoveOnTimerCallback(kTimerId);
-	AsaApi::GetCommands().RemoveConsoleCommand(kCmdReload);
-	AsaApi::GetCommands().RemoveConsoleCommand(kCmdList);
-	AsaApi::GetCommands().RemoveConsoleCommand(kCmdMeshHere);
-	AsaApi::GetCommands().RemoveConsoleCommand(kCmdZones);
-	AsaApi::GetCommands().RemoveConsoleCommand(kCmdRules);
-	AsaApi::GetCommands().RemoveConsoleCommand(kCmdExportSpots);
-	AsaApi::GetCommands().RemoveRconCommand(kCmdReload);
-	AsaApi::GetCommands().RemoveRconCommand(kCmdList);
-	AsaApi::GetCommands().RemoveRconCommand(kCmdRules);
-	AsaApi::GetCommands().RemoveRconCommand(kCmdExportSpots);
-
-	if (g_entry_hook_installed)
-	{
-		AsaApi::GetHooks().DisableHook(kHookEntry, reinterpret_cast<LPVOID>(&Hook_ANPCZoneManager_IsValidNPCEntry));
-		g_entry_hook_installed = false;
-	}
-	if (g_hook_installed)
-	{
-		AsaApi::GetHooks().DisableHook(kHookBeginPlay, reinterpret_cast<LPVOID>(&Hook_APrimalDinoCharacter_BeginPlay));
-		g_hook_installed = false;
-	}
-	if (g_zone_hook_installed)
-	{
-		AsaApi::GetHooks().DisableHook(kHookZoneSpawn, reinterpret_cast<LPVOID>(&Hook_ANPCZoneManager_SpawnNPCs));
-		g_zone_hook_installed = false;
-	}
+	g_registrations.reset(); // removes the timer and commands, then disables the hooks that installed
+	g_entry_hook_installed = false;
+	g_hook_installed = false;
+	g_zone_hook_installed = false;
 	FinishAutoAreaSaves();
 }
