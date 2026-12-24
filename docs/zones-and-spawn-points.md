@@ -71,6 +71,10 @@ and look. By hand: look for zones with a huge
 failures rise by the number of passes, the zone never succeeds. Switching it off also removes whatever it
 would have spawned; put those back with [SpawnPoints](#spawnpoints) if needed.
 
+To let a zone run again, take its name off the list and run `SpawnControl.Reload`: a zone that was kept off and is no
+longer listed is switched on. If the name was taken off while the server was down, the zone may stay off, because the
+state appears to persist in the save; put the name in `EnableZones` then.
+
 ## AutoDisableZones
 
 ```json
@@ -95,7 +99,8 @@ After each census, a zone is switched off when all of these hold:
 
 Each one is logged (`AutoDisableZones: switched off ...` with its failures, spawns and first three entries) and
 added to the `DisableZones` list in `<Map>.auto.json`, next to the auto block areas, so it stays off after a
-restart, like a `DisableZones` entry. Delete a name from that file to let the zone run again. Off unless
+restart, like a `DisableZones` entry. Delete a name from that file and
+reload to let the zone run again, or see [DisableZones](#disablezones) if the server was down. Off unless
 `Enabled`; the list is still kept off when it is turned off. It needs a map file of its own and a SharedConfig
 folder, like [AutoBlockRepeats](under-mesh.md#autoblockrepeats). At most `MaxZones` names are kept per map.
 

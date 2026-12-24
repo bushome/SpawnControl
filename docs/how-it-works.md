@@ -25,7 +25,8 @@ the map. Only wild creatures are touched.
    second. Each one is checked again first (still alive, still wild, not a mission creature, its class still
    has a rule) and then destroyed: no corpse, no loot, no death effects. A creature within
    `NearPlayerDistance` of a player goes to the back of the queue, up to 30 times, so removals happen out of
-   sight.
+   sight. The next census treats what is still queued as gone, so nothing extra is picked while a long queue
+   drains.
 5. **Rolling refresh.** With `Refresh.TurnoverHours` set, each census also queues its share of a slow
    turnover of the whole wild population: enough that every creature is replaced in about that many hours
    (24 h on 20,000 creatures is about 14 a minute), oldest first. The zones respawn them with freshly rolled
@@ -40,6 +41,8 @@ Under-mesh checks, block areas and the other location rules run alongside this c
 ## What is left alone
 
 - **Owned:** any creature on a player or tribe team (team 50000 and up), so all tames.
+- **Being tamed:** wild creatures that are unconscious or being tamed. They still count, so another creature of an
+  over-full class goes instead. Two things are stronger: a blocked class, and a confirmed under-mesh removal.
 - **Mission:** any creature whose `OwnerMission` is set. On ASA this covers outpost garrisons and raids on
   Lost Colony and missions on Genesis maps; on ASE, Genesis Part 1 and 2 missions. They are left alone even
   when they use the same classes as ordinary wild creatures.

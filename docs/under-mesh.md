@@ -124,7 +124,8 @@ It needs `UnderMesh` with `Remove`, a [SharedConfig folder](config-reference.md#
 and a map file for the map. The areas are saved to `<Map>.auto.json` next to it, in the `BlockAreas` format,
 and read back on every load (also with `Enabled` false). Edit or delete that file by hand to change them,
 then reload; to keep one for good, move it into the map file. Only that map's server writes it. `List verbose` marks
-auto areas `(auto)`.
+auto areas `(auto)`. If the file has a mistake that makes any of it unreadable, the next automatic save keeps it as
+`<Map>.auto.json.broken` and logs that, instead of overwriting it.
 
 ## AsaGen1OceanBand
 

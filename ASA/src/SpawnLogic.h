@@ -411,6 +411,8 @@ namespace SpawnControl
 		std::vector<std::string> disable_zones;
 		// Zones AutoDisableZones switched off, read from and saved to <Map>.auto.json; kept off like DisableZones.
 		std::vector<std::string> auto_disabled_zones;
+		// <Map>.auto.json is there but could not be read, so the auto areas and zones above are missing.
+		bool auto_file_unreadable = false;
 		std::vector<SpawnPointSet> spawn_points;
 		OverlapRule overlap;
 		UnderMeshRule under_mesh;
@@ -427,6 +429,8 @@ namespace SpawnControl
 	{
 		std::string label;       // shown in List, e.g. "Thralls"
 		std::string base_class;  // a parent class name every member derives from
+
+		bool operator==(const ReportFamily&) const = default;
 	};
 
 	struct Settings
@@ -1253,6 +1257,8 @@ namespace SpawnControl
 		double radius = 0;           // collision radius; 0 = unknown, never counted as overlapping
 		bool attached = false;       // riding or carried: sits inside another creature on purpose
 		bool buff_protected = false; // outside normal rules and counts; caller still tests under-mesh
+		bool leaving = false;        // already queued for removal: not counted and not picked again
+		bool taming = false;         // knocked out or being tamed: counts, but only a blocked class is removed
 	};
 
 	struct OverlapSample
@@ -1312,6 +1318,11 @@ namespace SpawnControl
 	// Density rules run last, on what the other rules leave: no cube AreaInFoundations across may hold
 	// more than Max of a rule's classes. Checked on two grids, the second shifted by half a cube, so a
 	// clump on a cube edge is still caught; the farthest from players in an over-full cube go first.
+	//
+	// Creatures already queued from an earlier census (leaving) are treated as gone. Counting them would pick
+	// others on top of them whenever players have moved since, and take a class far below its limit.
+	// A creature a player has knocked out or is taming counts like any other but is not picked, unless its
+	// class is blocked.
 	inline Plan PlanRemovals(const std::vector<ClassRule>& rules, const std::vector<GroupRule>& groups,
 		const std::vector<Creature>& creatures, const std::vector<DensityRule>& density = {}, const DensitySkip& skip = {},
 		double overlap_fraction = 0.5)
@@ -1321,6 +1332,8 @@ namespace SpawnControl
 		plan.group_counts.assign(groups.size(), 0);
 
 		auto valid_group = [&](int g) { return g >= 0 && static_cast<size_t>(g) < groups.size(); };
+		// Only for creatures whose class_index is valid.
+		auto spare = [&](const Creature& c) { return c.taming && !rules[c.class_index].blocked; };
 
 		// Per class: what is still unpicked, farthest from players first (ties keep census order).
 		// Creatures inside a block area go first, whatever their class, and are not counted.
@@ -1335,7 +1348,7 @@ namespace SpawnControl
 			{
 				const Creature& c = creatures[i];
 				if (c.class_index < 0 || static_cast<size_t>(c.class_index) >= rules.size() || rules[c.class_index].is_protected ||
-					c.buff_protected || !rules[c.class_index].overlap || c.in_block_area || c.attached || !(c.radius > 0 && c.radius <= kMaxOverlapRadius) ||
+					c.buff_protected || c.leaving || !rules[c.class_index].overlap || (c.in_block_area && !spare(c)) || c.attached || !(c.radius > 0 && c.radius <= kMaxOverlapRadius) ||
 					!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z))
 					continue;
 				order.push_back(i);
@@ -1368,12 +1381,17 @@ namespace SpawnControl
 					}
 				}
 
-				// Nearest a player first; one touching a creature already kept goes.
+				// Creatures being tamed first, then nearest a player; one touching a creature already kept goes.
 				std::vector<size_t> by_player(order.size());
 				for (size_t k = 0; k < order.size(); ++k)
 					by_player[k] = k;
 				std::stable_sort(by_player.begin(), by_player.end(),
-					[&](size_t a, size_t b) { return creatures[order[a]].player_distance < creatures[order[b]].player_distance; });
+					[&](size_t a, size_t b)
+					{
+						const Creature& ca = creatures[order[a]];
+						const Creature& cb = creatures[order[b]];
+						return spare(ca) != spare(cb) ? spare(ca) : ca.player_distance < cb.player_distance;
+					});
 				std::vector<bool> kept(order.size(), false);
 				for (size_t k : by_player)
 				{
@@ -1386,7 +1404,7 @@ namespace SpawnControl
 							break;
 						}
 					}
-					if (inside == nullptr)
+					if (inside == nullptr || spare(creatures[order[k]]))
 					{
 						kept[k] = true;
 						continue;
@@ -1408,9 +1426,9 @@ namespace SpawnControl
 			if (creature.class_index < 0 || static_cast<size_t>(creature.class_index) >= rules.size())
 				continue;
 			const ClassRule& rule = rules[creature.class_index];
-			if (rule.is_protected || creature.buff_protected || removed[i])
+			if (rule.is_protected || creature.buff_protected || creature.leaving || removed[i])
 				continue;
-			if (creature.in_block_area)
+			if (creature.in_block_area && !spare(creature))
 			{
 				removed[i] = true;
 				plan.remove.push_back(creature.id);
@@ -1423,7 +1441,8 @@ namespace SpawnControl
 				if (valid_group(g))
 					++plan.group_counts[g];
 			}
-			remaining[creature.class_index].push_back(&creature);
+			if (!spare(creature))
+				remaining[creature.class_index].push_back(&creature);
 		}
 		for (auto& list : remaining)
 		{
@@ -1515,7 +1534,7 @@ namespace SpawnControl
 			for (size_t i = 0; i < creatures.size(); ++i)
 			{
 				const int c = creatures[i].class_index;
-				if (removed[i] || creatures[i].buff_protected || skips_density[i] || c < 0 || static_cast<size_t>(c) >= rules.size() || rules[c].is_protected)
+				if (removed[i] || creatures[i].buff_protected || creatures[i].leaving || skips_density[i] || c < 0 || static_cast<size_t>(c) >= rules.size() || rules[c].is_protected)
 					continue;
 				const auto& member_of = rules[c].density;
 				if (std::find(member_of.begin(), member_of.end(), static_cast<int>(d)) != member_of.end())
@@ -1597,9 +1616,13 @@ namespace SpawnControl
 						{
 							return creatures[a].player_distance > creatures[b].player_distance;
 						});
-					for (size_t k = 0; k < list.size() - static_cast<size_t>(rule.max); ++k)
+					size_t excess = list.size() - static_cast<size_t>(rule.max);
+					for (size_t k = 0; k < list.size() && excess > 0; ++k)
 					{
 						const Creature& creature = creatures[list[k]];
+						if (spare(creature))
+							continue;
+						--excess;
 						removed[list[k]] = true;
 						plan.remove.push_back(creature.id);
 						uncount(static_cast<size_t>(creature.class_index));
@@ -2085,12 +2108,14 @@ namespace SpawnControl
 			catch (const std::exception& e)
 			{
 				settings.warnings.push_back(file + ": " + e.what() + "; its areas are not in force");
+				target->auto_file_unreadable = true;
 				continue;
 			}
 			detail::WarnUnknown(body, { "BlockAreas", "DisableZones" }, file + " ", settings.warnings);
 			if (!body.is_object() || (!body.contains("BlockAreas") && !body.contains("DisableZones")))
 			{
 				settings.warnings.push_back(file + " needs a BlockAreas or DisableZones list; ignored");
+				target->auto_file_unreadable = true;
 				continue;
 			}
 			if (body.contains("BlockAreas"))
@@ -2377,6 +2402,47 @@ namespace SpawnControl
 		if (!disabled_zones.empty())
 			out["DisableZones"] = disabled_zones;
 		return out;
+	}
+
+	// Call before <Map>.auto.json is replaced. A file with entries this plugin could not read (a typo in a hand
+	// edit) holds areas and zones that exist nowhere else, so it is renamed instead of overwritten. Returns the
+	// new file name, or nothing when the file is fine or absent. Throws when it can be neither read nor renamed;
+	// the caller must not write then.
+	inline std::string SetAsideBrokenAutoFile(const std::filesystem::path& path)
+	{
+		namespace fs = std::filesystem;
+		if (!fs::exists(path))
+			return {};
+		const std::string text = detail::ReadWholeFile(path);
+		bool readable = false;
+		try
+		{
+			std::vector<std::string> ignored, problems;
+			const nlohmann::json body = ParseJsonText(text, "", ignored);
+			if (body.is_object() && (body.contains("BlockAreas") || body.contains("DisableZones")))
+			{
+				if (body.contains("BlockAreas"))
+					detail::ReadAreas(body["BlockAreas"], "", problems);
+				detail::ReadStrings(body, "DisableZones", {}, problems, "");
+				readable = problems.empty();
+			}
+		}
+		catch (const std::exception&)
+		{
+		}
+		if (readable)
+			return {};
+		// Never on top of an earlier one: that may be the better copy.
+		for (int n = 1; n < 1000; ++n)
+		{
+			fs::path aside = path;
+			aside += n == 1 ? std::string(".broken") : ".broken" + std::to_string(n);
+			if (fs::exists(aside))
+				continue;
+			fs::rename(path, aside);
+			return detail::Utf8FromPath(aside.filename());
+		}
+		throw std::runtime_error("it cannot be read, and too many .broken copies of it exist already");
 	}
 
 	// ------------------------------------------------------------------------------------------

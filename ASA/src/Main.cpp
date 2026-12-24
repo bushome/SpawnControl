@@ -120,6 +120,7 @@ namespace
 		double radius = 0;
 		bool attached = false;
 		bool buff_protected = false;
+		bool taming = false;       // knocked out or being tamed
 	};
 
 	struct Report
@@ -454,11 +455,17 @@ namespace
 		return std::chrono::duration<double>(Clock::now() - g_loaded_at).count();
 	}
 
+	// Knocked out, or a player is taming it. It stays on the wild team until the tame completes.
+	bool BeingTamed(APrimalDinoCharacter* dino)
+	{
+		return !dino->IsConscious() || dino->TamingTeamIDField() != 0;
+	}
+
 	// May this wild creature be refreshed right now? Not while unconscious, being tamed, recently hurt or
 	// young (wild babies follow a parent).
 	bool RefreshAllowedNow(APrimalDinoCharacter* dino)
 	{
-		if (!dino->IsConscious() || dino->TamingTeamIDField() != 0)
+		if (BeingTamed(dino))
 			return false;
 		const float baby_age = dino->BabyAgeField();
 		if (baby_age > 0.0f && baby_age < 1.0f)
@@ -629,7 +636,8 @@ namespace
 	// SpawnPoints: per set in the map's rules, what was loaded, counted and spawned since load.
 	struct SpawnSetState
 	{
-		std::vector<UClass*> loaded;       // per class, once loaded
+		// Per class, once loaded. Weak: with its last creature gone the game may unload the class.
+		std::vector<TWeakObjectPtr<UClass>> loaded;
 		std::vector<bool> load_failed;     // per class: its blueprint did not load (said once)
 		int count = 0;                     // its classes in the area at the last census
 		Clock::time_point last_spawn{};
@@ -825,6 +833,7 @@ namespace
 			for (const std::string& warning : settings.warnings)
 				PluginLog()->warn("Config: {}", warning);
 			const bool buffs_changed = g_settings.protected_buffs != settings.protected_buffs;
+			const bool families_changed = g_settings.report_families != settings.report_families;
 			g_buff_class_matches.clear();
 			g_settings = std::move(settings);
 			g_settings_loaded = true;
@@ -835,6 +844,14 @@ namespace
 				g_counts_ready = false;
 				g_census_running = false;
 				g_seconds_since_census = g_settings.census_interval_seconds;
+			}
+			if (families_changed && (g_census_running || g_have_report))
+			{
+				// The running census and the last report count families by their place in the old list.
+				g_census_running = false;
+				g_seconds_since_census = g_settings.census_interval_seconds;
+				g_last.family_wild.clear();
+				g_last.family_mission.clear();
 			}
 			PluginLog()->info("Config loaded from {}: {} map section(s){}; using {} for {}", SummarizeSources(g_settings.sources),
 				g_settings.maps.size(), g_settings.has_default ? " and Default" : "",
@@ -852,7 +869,7 @@ namespace
 	// Queue
 	// ------------------------------------------------------------------------------------------
 
-	// Returns false when already queued or buff-protected against an ordinary removal.
+	// Returns false when already queued for removal or buff-protected against an ordinary removal.
 	bool Enqueue(APrimalDinoCharacter* dino, int class_index, bool refresh = false, bool area = false, bool mesh = false)
 	{
 		if (!mesh && HasProtectedBuff(dino))
@@ -866,7 +883,20 @@ namespace
 		const uint64_t key = WeakKey(item.creature);
 		if (!g_queued.insert(key).second)
 		{
-			// A pending ordinary removal or refresh can become a confirmed mesh removal.
+			// A pending refresh can become an ordinary removal, and either a confirmed mesh removal.
+			if (!mesh && !refresh)
+			{
+				for (QueueItem& queued : g_queue)
+				{
+					if (WeakKey(queued.creature) != key)
+						continue;
+					if (!queued.refresh)
+						return false;
+					queued.refresh = false;
+					queued.area = area;
+					return true;
+				}
+			}
 			if (mesh)
 			{
 				for (QueueItem& queued : g_queue)
@@ -1007,6 +1037,16 @@ namespace
 				continue;
 			}
 
+			// Knocked out or being tamed since it was picked. It stays, so it counts again.
+			if (!item.mesh && !g_classes[item.class_index].rule.blocked && BeingTamed(dino))
+			{
+				g_queued.erase(WeakKey(item.creature));
+				++g_removed_skipped;
+				if (g_counts_ready)
+					AdjustCounts(item.class_index, +1);
+				continue;
+			}
+
 			// Keep removals out of players' sight while there is anything else to do.
 			if (item.deferrals < kMaxNearPlayerDeferrals &&
 				NearestPlayerDistance(dino->GetLocation(), players) < g_settings.near_player_distance)
@@ -1037,6 +1077,9 @@ namespace
 		g_census_items.clear();
 		g_refresh_items.clear();
 		g_first_seen_building.clear();
+		g_band_building = 0; // a reload can stop a census half way
+		g_band_building_by_class.clear();
+		g_band_seen_building.clear();
 		g_player_positions = PlayerPositions();
 		g_spawned_during_census.assign(g_classes.size(), 0);
 
@@ -1155,6 +1198,7 @@ namespace
 		item.creature = GetWeakReference(dino);
 		item.class_index = class_index;
 		item.buff_protected = buff_protected;
+		item.taming = BeingTamed(dino);
 		item.player_distance = refresh_position ? refresh_position->player_distance : NearestPlayerDistance(location, g_player_positions);
 		item.x = static_cast<double>(location.X);
 		item.y = static_cast<double>(location.Y);
@@ -1240,6 +1284,13 @@ namespace
 			return std::exchange(error_, {});
 		}
 
+		// What an unreadable file was renamed to before it was replaced.
+		std::string TakeSetAside()
+		{
+			std::lock_guard lock(mutex_);
+			return std::exchange(set_aside_, {});
+		}
+
 		void Finish()
 		{
 			if (worker_.joinable())
@@ -1250,8 +1301,13 @@ namespace
 		}
 
 	private:
-		static void Write(const AutoAreaSave& save)
+		void Write(const AutoAreaSave& save)
 		{
+			if (std::string kept = SetAsideBrokenAutoFile(save.path); !kept.empty())
+			{
+				std::lock_guard lock(mutex_);
+				set_aside_ = std::move(kept);
+			}
 			auto temporary_path = save.path;
 			temporary_path += "." + std::to_string(GetCurrentProcessId()) + ".tmp";
 			std::ofstream file(temporary_path, std::ios::binary | std::ios::trunc);
@@ -1289,6 +1345,7 @@ namespace
 		std::condition_variable_any ready_;
 		std::optional<AutoAreaSave> pending_;
 		std::string error_;
+		std::string set_aside_;
 		std::jthread worker_;
 	};
 
@@ -1300,6 +1357,9 @@ namespace
 
 	void ReportAutoAreaSaveError()
 	{
+		if (const std::string kept = AreaWriter().TakeSetAside(); !kept.empty())
+			PluginLog()->warn("The auto areas file could not be read, so it was kept as {} and a new one was started. Correct it, copy its "
+				"entries back and reload", kept);
 		if (const std::string error = AreaWriter().TakeError(); !error.empty())
 			PluginLog()->error("Could not save {}; the new auto areas and zones hold until the next reload", error);
 	}
@@ -1467,13 +1527,23 @@ namespace
 		for (const ClassEntry& entry : g_classes)
 			rules.push_back(entry.rule);
 
+		// Picked by an earlier census and still waiting. Refresh picks may be dropped again, so those count.
+		// One destroyed since this census saw it is gone as well.
+		std::unordered_set<uint64_t> leaving;
+		for (const QueueItem& item : g_queue)
+		{
+			if (!item.refresh)
+				leaving.insert(WeakKey(item.creature));
+		}
+
 		std::vector<Creature> creatures;
 		creatures.reserve(g_census_items.size());
 		for (size_t i = 0; i < g_census_items.size(); ++i)
 		{
-			const CensusItem& item = g_census_items[i];
+			CensusItem& item = g_census_items[i];
 			creatures.push_back({ i, item.class_index, item.player_distance, item.x, item.y, item.z, item.in_cave, item.in_block_area,
-				item.radius, item.attached, item.buff_protected });
+				item.radius, item.attached, item.buff_protected,
+				item.creature.Get() == nullptr || leaving.count(WeakKey(item.creature)) > 0, item.taming });
 		}
 
 		static const std::vector<GroupRule> no_groups;
@@ -1500,7 +1570,6 @@ namespace
 		g_spawned_during_census.clear();
 		g_counts_ready = true;
 
-		// Anything already queued is still on its way out; the plan counted it as present.
 		size_t newly_queued = 0;
 		for (size_t id : plan.remove)
 		{
@@ -3136,10 +3205,20 @@ namespace
 	{
 		if (search)
 		{
+			// Zones kept off until now: one that is no longer listed runs again.
+			std::vector<std::string> was_off;
+			for (const EnabledZone& entry : g_enable_zone_list)
+			{
+				if (!entry.on)
+					was_off.push_back(entry.name);
+			}
 			g_enable_zone_list.clear();
 			UWorld* world = World();
 			if (g_rules == nullptr || world == nullptr)
 				return;
+			// An unreadable auto file is no reason to start its zones; they stay as they are.
+			if (g_rules->auto_file_unreadable)
+				was_off.clear();
 			// Wanted state per name; DisableZones last so it wins over EnableZones.
 			std::vector<std::pair<std::string, bool>> wanted;
 			for (const std::string& name : g_rules->enable_zones)
@@ -3165,7 +3244,7 @@ namespace
 				if (!listed)
 					wanted.emplace_back(name, false);
 			}
-			if (wanted.empty())
+			if (wanted.empty() && was_off.empty())
 				return;
 			std::vector<bool> found(wanted.size(), false);
 			size_t zones_seen = 0;
@@ -3184,13 +3263,20 @@ namespace
 					++zones_seen;
 					ANPCZoneManager* zone = reinterpret_cast<ANPCZoneManager*>(actor);
 					const std::string name = ObjectName(zone);
+					bool listed = false;
 					for (size_t i = 0; i < wanted.size(); ++i)
 					{
+						listed = listed || EqualsNoCase(name, wanted[i].first);
 						if (!found[i] && EqualsNoCase(name, wanted[i].first))
 						{
 							found[i] = true;
 							g_enable_zone_list.push_back({ zone, name, wanted[i].second, i >= first_auto });
 						}
+					}
+					if (!listed && !ZoneField<bool>(zone, "bEnabled") && std::find(was_off.begin(), was_off.end(), name) != was_off.end())
+					{
+						ZoneField<bool>(zone, "bEnabled") = true;
+						PluginLog()->info("Zone {} is no longer on a DisableZones list; switched on", name);
 					}
 				}
 			}
@@ -3316,17 +3402,20 @@ namespace
 		std::uniform_real_distribution<double> roll(0.0, 1.0);
 		const size_t c = PickWeighted(set.classes, roll(g_spawn_rng));
 		const SpawnClass& spawn_class = set.classes[c];
-		if (state.loaded[c] == nullptr && !state.load_failed[c])
+		UClass* cls = state.loaded[c].Get();
+		if (cls == nullptr && !state.load_failed[c])
 		{
-			state.loaded[c] = UVictoryCore::BPLoadClass(FString(spawn_class.blueprint.c_str()));
-			if (state.loaded[c] == nullptr)
+			cls = UVictoryCore::BPLoadClass(FString(spawn_class.blueprint.c_str()));
+			if (cls != nullptr)
+				state.loaded[c] = GetWeakReference(cls);
+			else
 			{
 				state.load_failed[c] = true;
 				PluginLog()->warn("SpawnPoints \"{}\": cannot load {} ({}); that class is skipped until the next reload", set.name, spawn_class.path,
 					spawn_class.blueprint);
 			}
 		}
-		if (state.loaded[c] == nullptr)
+		if (cls == nullptr)
 		{
 			++state.failed;
 			return;
@@ -3337,7 +3426,7 @@ namespace
 		const FRotator rotation(0, std::uniform_real_distribution<double>(0.0, 360.0)(g_spawn_rng), 0);
 		const bool set_level = set.min_base_level > 0;
 		const int base_level = set_level ? std::uniform_int_distribution<int>(set.min_base_level, set.max_base_level)(g_spawn_rng) : 0;
-		APrimalDinoCharacter* dino = APrimalDinoCharacter::SpawnDino(world, TSubclassOf<APrimalDinoCharacter>(state.loaded[c]), location, rotation,
+		APrimalDinoCharacter* dino = APrimalDinoCharacter::SpawnDino(world, TSubclassOf<APrimalDinoCharacter>(cls), location, rotation,
 			1.0f, 0, false, set_level, base_level, false, 1.0f, 0, false, true, roll(g_spawn_rng) < 0.5);
 		if (dino == nullptr)
 		{
@@ -3370,7 +3459,7 @@ namespace
 			g_spawn_states.assign(sets.size(), SpawnSetState());
 			for (size_t i = 0; i < sets.size(); ++i)
 			{
-				g_spawn_states[i].loaded.assign(sets[i].classes.size(), nullptr);
+				g_spawn_states[i].loaded.assign(sets[i].classes.size(), {});
 				g_spawn_states[i].load_failed.assign(sets[i].classes.size(), false);
 				g_spawn_states[i].point_ok.assign(sets[i].points.size(), 0);
 				g_spawn_states[i].point_failed.assign(sets[i].points.size(), 0);

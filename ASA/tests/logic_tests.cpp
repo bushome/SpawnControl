@@ -1333,6 +1333,161 @@ static void TestConfigFile(const std::string& path, bool shipped_expectations)
 	CHECK(ResolveClass(settings, lost_colony, kOutpostZombie).is_protected);
 }
 
+static void TestRemovalQueue()
+{
+	// 20 of a class, limit 10: the farthest 10 go. Those still queued at the next census are not counted and
+	// nobody else is picked for them, although the players have moved to the other end.
+	ClassRule limited;
+	limited.limit = 10;
+	std::vector<Creature> creatures;
+	for (int i = 0; i < 20; ++i)
+	{
+		Creature c;
+		c.id = i;
+		c.x = i * 5000.0;
+		c.player_distance = i * 5000.0;
+		creatures.push_back(c);
+	}
+	const Plan first = PlanRemovals({ limited }, {}, creatures);
+	CHECK(first.remove.size() == 10 && first.class_counts[0] == 10);
+	for (size_t id : first.remove)
+		creatures[id].leaving = true;
+	for (Creature& c : creatures)
+		c.player_distance = 100000 - c.player_distance;
+	const Plan second = PlanRemovals({ limited }, {}, creatures);
+	CHECK(second.remove.empty() && second.class_counts[0] == 10);
+	limited.limit = 7;
+	CHECK(PlanRemovals({ limited }, {}, creatures).remove.size() == 3);
+
+	// Leaving creatures take no room in a group, a cube or a stack either.
+	ClassRule crowded;
+	crowded.groups = { 0 };
+	crowded.density = { 0 };
+	crowded.overlap = true;
+	std::vector<Creature> stack(4);
+	for (size_t i = 0; i < stack.size(); ++i)
+	{
+		stack[i].id = i;
+		stack[i].radius = 100;
+		stack[i].leaving = i > 0;
+	}
+	GroupRule group;
+	group.max = 1;
+	DensityRule cube;
+	cube.max = 1;
+	cube.size = 1000;
+	const Plan crowd = PlanRemovals({ crowded }, { group }, stack, { cube });
+	CHECK(crowd.remove.empty() && crowd.class_counts[0] == 1 && crowd.group_counts[0] == 1);
+}
+
+static void TestTaming()
+{
+	// A creature being tamed counts, but others go for it, whatever the rule.
+	const auto line = [](int n) {
+		std::vector<Creature> list;
+		for (int i = 0; i < n; ++i)
+		{
+			Creature c;
+			c.id = i;
+			c.player_distance = i;
+			c.x = i;
+			c.radius = 100;
+			list.push_back(c);
+		}
+		list.back().taming = true; // the farthest: first in line without this
+		return list;
+	};
+	const auto spared = [](const Plan& plan, size_t id) { return std::find(plan.remove.begin(), plan.remove.end(), id) == plan.remove.end(); };
+
+	ClassRule limited;
+	limited.limit = 2;
+	Plan plan = PlanRemovals({ limited }, {}, line(5));
+	CHECK(plan.remove.size() == 3 && spared(plan, 4) && plan.class_counts[0] == 2);
+
+	ClassRule grouped;
+	grouped.groups = { 0 };
+	GroupRule group;
+	group.max = 2;
+	plan = PlanRemovals({ grouped }, { group }, line(5));
+	CHECK(plan.remove.size() == 3 && spared(plan, 4) && plan.group_counts[0] == 2);
+
+	ClassRule dense;
+	dense.density = { 0 };
+	DensityRule cube;
+	cube.max = 2;
+	cube.size = 1000;
+	plan = PlanRemovals({ dense }, {}, line(5), { cube });
+	CHECK(plan.remove.size() == 3 && spared(plan, 4));
+
+	ClassRule stacked;
+	stacked.overlap = true;
+	plan = PlanRemovals({ stacked }, {}, line(3));
+	CHECK(plan.remove.size() == 2 && spared(plan, 2));
+
+	std::vector<Creature> inside = line(2);
+	inside[0].in_block_area = inside[1].in_block_area = true;
+	plan = PlanRemovals({ ClassRule() }, {}, inside);
+	CHECK(plan.remove == std::vector<size_t>{ 0 } && plan.class_counts[0] == 1);
+
+	// More being tamed than allowed: they all stay, and planning ends.
+	std::vector<Creature> all = line(4);
+	for (Creature& c : all)
+		c.taming = true;
+	limited.limit = 1;
+	limited.groups = { 0 };
+	limited.density = { 0 };
+	limited.overlap = true;
+	group.max = 1;
+	cube.max = 1;
+	plan = PlanRemovals({ limited }, { group }, all, { cube });
+	CHECK(plan.remove.empty() && plan.class_counts[0] == 4);
+
+	// A blocked class goes all the same.
+	ClassRule blocked;
+	blocked.blocked = true;
+	CHECK(PlanRemovals({ blocked }, {}, line(3)).remove.size() == 3);
+}
+
+static void TestBrokenAutoFile()
+{
+	namespace fs = std::filesystem;
+	const fs::path folder = fs::temp_directory_path() / "spawncontrol_broken_auto_test";
+	fs::remove_all(folder);
+	fs::create_directories(folder / "shared");
+	const auto write = [&](const fs::path& name, const std::string& text) { std::ofstream(folder / name, std::ios::binary) << text; };
+	const auto read = [&](const fs::path& name) {
+		std::ifstream file(folder / name, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(file), {});
+	};
+	write("config.json", R"({ "SharedConfig": "shared" })");
+	write("shared/config.json", "{}");
+	write("shared/Isle.json", "{}");
+	const fs::path path = folder / "shared" / "Isle.auto.json";
+
+	CHECK(SetAsideBrokenAutoFile(path).empty()); // nothing there yet
+	const std::string good = R"({ "BlockAreas": [ { "Name": "A", "Location": [ 1, 2, 3 ], "RadiusInFoundations": 5 } ], "DisableZones": [ "Z" ] })";
+	write("shared/Isle.auto.json", good);
+	CHECK(SetAsideBrokenAutoFile(path).empty() && fs::exists(path));
+	Settings settings = LoadConfigFiles(folder);
+	CHECK(!settings.maps[0].auto_file_unreadable && settings.maps[0].block_areas.size() == 1);
+	write("shared/Isle.auto.json", good.substr(0, good.size() - 3) + ", ] }"); // a stray comma is still readable
+	CHECK(SetAsideBrokenAutoFile(path).empty());
+
+	const std::string typo = good.substr(1);
+	write("shared/Isle.auto.json", typo);
+	settings = LoadConfigFiles(folder);
+	CHECK(settings.maps[0].auto_file_unreadable && settings.maps[0].block_areas.empty());
+	CHECK(SetAsideBrokenAutoFile(path) == "Isle.auto.json.broken" && !fs::exists(path));
+	CHECK(read("shared/Isle.auto.json.broken") == typo);
+	// One bad entry is enough, and an earlier copy is never replaced.
+	write("shared/Isle.auto.json", R"({ "BlockAreas": [ { "Name": "A", "Location": "here" } ] })");
+	CHECK(SetAsideBrokenAutoFile(path) == "Isle.auto.json.broken2");
+	CHECK(read("shared/Isle.auto.json.broken") == typo);
+	CHECK(!LoadConfigFiles(folder).maps[0].auto_file_unreadable); // the copies are not read as map files
+	CHECK(LoadConfigFiles(folder).maps.size() == 1);
+	fs::remove_all(folder);
+}
+
 int main(int argc, char** argv)
 {
 	TestStrings();
@@ -1341,6 +1496,8 @@ int main(int argc, char** argv)
 	TestResolve();
 	TestBuffProtection();
 	TestPlan();
+	TestRemovalQueue();
+	TestTaming();
 	TestDensity();
 	TestBlockAreas();
 	TestOverlap();
@@ -1354,6 +1511,7 @@ int main(int argc, char** argv)
 	TestDefaultSection();
 	TestSharedConfig();
 	TestAutoBlock();
+	TestBrokenAutoFile();
 	TestSpawnPoints();
 	TestMeshZoneStop();
 	TestChurnAndSources();
