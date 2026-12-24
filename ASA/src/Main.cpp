@@ -154,7 +154,13 @@ namespace
 	std::string g_section_source;      // how the section was chosen, for List
 
 	std::vector<ClassEntry> g_classes;
-	std::unordered_map<UClass*, int> g_class_index;
+	// The weak pointer tells whether the address still holds that class: the game can unload one nobody uses.
+	struct KnownClass
+	{
+		TWeakObjectPtr<UClass> cls;
+		int index = 0;
+	};
+	std::unordered_map<UClass*, KnownClass> g_class_index;
 	std::unordered_map<UClass*, bool> g_buff_class_matches;
 
 	// Live counts: set by each finished census, adjusted by spawns and removals in between.
@@ -479,6 +485,54 @@ namespace
 		return true;
 	}
 
+	// EnableZones / DisableZones: named zones kept switched on or off (found once per load, checked each census).
+	struct EnabledZone
+	{
+		ANPCZoneManager* zone = nullptr;
+		std::string name;
+		bool on = true;   // the state SpawnControl keeps it in
+		bool is_auto = false; // from AutoDisableZones (<Map>.auto.json), not the map file
+	};
+	std::vector<EnabledZone> g_enable_zone_list;
+
+	// Zones are remembered by address. A mod can remove one, so each is also held as a weak pointer; DropGoneZones forgets
+	// those that are gone before anything reads them, and TrackZone starts over when an address is used for another zone.
+	std::unordered_map<ANPCZoneManager*, TWeakObjectPtr<UObject>> g_zone_refs;
+
+	void ForgetZone(ANPCZoneManager* zone)
+	{
+		g_zone_calls.erase(zone);
+		g_zone_churn.erase(zone);
+		g_zone_stats.erase(zone);
+		std::erase_if(g_creature_zone, [zone](const auto& entry) { return entry.second.zone == zone; });
+		std::erase_if(g_enable_zone_list, [zone](const EnabledZone& entry) { return entry.zone == zone; });
+	}
+
+	void TrackZone(ANPCZoneManager* zone)
+	{
+		UObject* object = reinterpret_cast<UObject*>(zone);
+		const auto [found, is_new] = g_zone_refs.try_emplace(zone);
+		if (!is_new && found->second.Get() == object)
+			return;
+		if (!is_new)
+			ForgetZone(zone);
+		found->second = GetWeakReference(object);
+	}
+
+	void DropGoneZones()
+	{
+		for (auto it = g_zone_refs.begin(); it != g_zone_refs.end();)
+		{
+			if (it->second.Get() != nullptr)
+			{
+				++it;
+				continue;
+			}
+			ForgetZone(it->first);
+			it = g_zone_refs.erase(it);
+		}
+	}
+
 	void ResolveEntryRules(ClassEntry& entry)
 	{
 		entry.rule = ResolveClass(g_settings, g_rules, entry.info);
@@ -489,8 +543,8 @@ namespace
 	int ClassIndexFor(UClass* cls)
 	{
 		const auto found = g_class_index.find(cls);
-		if (found != g_class_index.end())
-			return found->second;
+		if (found != g_class_index.end() && found->second.cls.Get() == cls)
+			return found->second.index;
 
 		ClassEntry entry;
 		int depth = 0;
@@ -500,11 +554,21 @@ namespace
 		entry.info.short_name = !entry.info.chain.empty() ? entry.info.chain.front() : ShortNameFromPath(entry.info.path);
 		if (entry.info.path.empty())
 			entry.info.path = entry.info.short_name;
+
+		// A class the game loaded again keeps its entry, and with it its counts.
+		for (size_t i = 0; i < g_classes.size(); ++i)
+		{
+			if (g_classes[i].info.path == entry.info.path && g_classes[i].info.chain == entry.info.chain)
+			{
+				g_class_index[cls] = KnownClass{ GetWeakReference(cls), static_cast<int>(i) };
+				return static_cast<int>(i);
+			}
+		}
 		ResolveEntryRules(entry);
 
 		const int index = static_cast<int>(g_classes.size());
 		g_classes.push_back(std::move(entry));
-		g_class_index.emplace(cls, index);
+		g_class_index[cls] = KnownClass{ GetWeakReference(cls), index };
 		g_class_counts.push_back(0);
 		return index;
 	}
@@ -654,15 +718,6 @@ namespace
 	T& ZoneField(ANPCZoneManager* zone, const char* name);
 	bool IsZoneManager(AActor* actor, std::unordered_map<UClass*, bool>& known);
 
-	// EnableZones / DisableZones: named zones kept switched on or off (found once per load, checked each census).
-	struct EnabledZone
-	{
-		ANPCZoneManager* zone = nullptr;
-		std::string name;
-		bool on = true;   // the state SpawnControl keeps it in
-		bool is_auto = false; // from AutoDisableZones (<Map>.auto.json), not the map file
-	};
-	std::vector<EnabledZone> g_enable_zone_list;
 	uint64_t g_zones_switched_on = 0;   // times a listed zone was found in the wrong state and switched, since load
 	std::unordered_map<UClass*, bool> g_zone_class_known;
 
@@ -1071,6 +1126,7 @@ namespace
 	void StartCensus()
 	{
 		g_census_running = true;
+		g_buff_class_matches.clear(); // by address: looked up again each census
 		g_census_level = 0;
 		g_census_actor = 0;
 		g_census_started = Clock::now();
@@ -2050,7 +2106,8 @@ namespace
 			if (zone != g_zone_stats.end() && zone->second.stopped)
 			{
 				++g_stopped_zone_refusals;
-				++g_zone_calls[_this].refused;
+				if (const auto calls = g_zone_calls.find(_this); calls != g_zone_calls.end())
+					++calls->second.refused;
 				return false;
 			}
 		}
@@ -2068,12 +2125,17 @@ namespace
 			{
 				++g_entry_refused;
 				++g_refused_since_log[first_full];
-				++g_zone_calls[_this].refused;
+				if (const auto calls = g_zone_calls.find(_this); calls != g_zone_calls.end())
+					++calls->second.refused;
 			}
 		}
 		catch (const std::exception& exception)
 		{
 			PluginLog()->error("Spawn entry check failed: {}", exception.what());
+		}
+		catch (...)
+		{
+			PluginLog()->error("Spawn entry check failed: {}", "unknown exception");
 		}
 		const double us = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 		g_entry_total_us += us;
@@ -2088,25 +2150,30 @@ namespace
 	{
 		if (g_game_thread.load() != GetCurrentThreadId())
 			return ANPCZoneManager_SpawnNPCs_original(_this);
-		if (!g_zone_churn.empty())
-		{
-			const auto churn = g_zone_churn.find(_this);
-			if (churn != g_zone_churn.end() && churn->second.holding)
+		ZoneCalls* calls = nullptr;
+		const bool held = PluginGuards::Guarded("SpawnNPCs", [&]
 			{
-				if (ChurnStillFull(churn->second))
+				TrackZone(_this);
+				const auto churn = g_zone_churn.find(_this);
+				if (churn != g_zone_churn.end() && churn->second.holding)
 				{
-					++g_churn_held_calls;
-					return false;
+					if (ChurnStillFull(churn->second))
+					{
+						++g_churn_held_calls;
+						return true;
+					}
+					churn->second.holding = false;
 				}
-				churn->second.holding = false;
-			}
-		}
-		ZoneCalls& calls = g_zone_calls[_this];
-		if (calls.calls == 0)
-		{
-			calls.base_failures = ZoneField<int>(_this, "NumSpawnFailures");
-			calls.base_spawned = ZoneField<int>(_this, "NumNPCSpawned");
-		}
+				calls = &g_zone_calls[_this];
+				if (calls->calls == 0)
+				{
+					calls->base_failures = ZoneField<int>(_this, "NumSpawnFailures");
+					calls->base_spawned = ZoneField<int>(_this, "NumNPCSpawned");
+				}
+				return false;
+			}, [] { return false; });
+		if (held)
+			return false;
 		struct ZoneScope
 		{
 			ANPCZoneManager* outer;
@@ -2124,9 +2191,12 @@ namespace
 		++g_zone_spawn_calls;
 		const ZoneScope scope(_this);
 		const bool spawn_returned_true = ANPCZoneManager_SpawnNPCs_original(_this);
-		++calls.calls;
-		if (spawn_returned_true)
-			++calls.returned_true;
+		if (calls != nullptr)
+		{
+			++calls->calls;
+			if (spawn_returned_true)
+				++calls->returned_true;
+		}
 		return spawn_returned_true;
 	}
 
@@ -2147,6 +2217,10 @@ namespace
 		catch (const std::exception& exception)
 		{
 			PluginLog()->error("Spawn check failed: {}", exception.what());
+		}
+		catch (...)
+		{
+			PluginLog()->error("Spawn check failed: {}", "unknown exception");
 		}
 		const double us = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 		g_hook_total_us += us;
@@ -2203,6 +2277,7 @@ namespace
 		if (!g_map_known)
 			ApplyRules();
 
+		DropGoneZones();
 		AdvanceCensus();
 		ReportRemovalInterval();
 		MeshTick();
@@ -2534,6 +2609,7 @@ namespace
 
 	std::string ListText(std::string_view filter)
 	{
+		DropGoneZones();
 		constexpr std::string_view whitespace = " \t\r\n";
 		const size_t first = filter.find_first_not_of(whitespace);
 		filter = first == std::string_view::npos ? std::string_view{} : filter.substr(first, filter.find_last_not_of(whitespace) - first + 1);
@@ -2979,6 +3055,7 @@ namespace
 	// SpawnControl.ExportSpots: writes <Section>.spots.json and <Section>.spots.csv to the SharedConfig folder.
 	std::string ExportSpotsText()
 	{
+		DropGoneZones();
 		if (!g_settings_loaded || g_rules == nullptr)
 			return "No map section is in use; nothing to export.\n";
 		if (g_settings.auto_folder.empty())
@@ -3066,6 +3143,7 @@ namespace
 
 	std::string ReloadCommandText()
 	{
+		DropGoneZones();
 		std::string error;
 		if (!ReloadSettings(error))
 		{
@@ -3244,6 +3322,7 @@ namespace
 			if (wanted.empty() && was_off.empty())
 				return;
 			std::vector<bool> found(wanted.size(), false);
+			g_zone_class_known.clear();
 			size_t zones_seen = 0;
 			auto& levels = world->LevelsField();
 			for (int32 l = 0; l < levels.Num(); ++l)
@@ -3266,6 +3345,7 @@ namespace
 						listed = listed || EqualsNoCase(name, wanted[i].first);
 						if (!found[i] && EqualsNoCase(name, wanted[i].first))
 						{
+							TrackZone(zone);
 							found[i] = true;
 							g_enable_zone_list.push_back({ zone, name, wanted[i].second, i >= first_auto });
 						}
@@ -3541,6 +3621,7 @@ namespace
 
 	std::string ZonesHereText(const FVector& at, int radius_foundations, const std::string& filter)
 	{
+		DropGoneZones();
 		UWorld* world = World();
 		if (world == nullptr)
 			return "No world.\n";
