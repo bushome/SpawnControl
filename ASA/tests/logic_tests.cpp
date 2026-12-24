@@ -1488,6 +1488,32 @@ static void TestBrokenAutoFile()
 	fs::remove_all(folder);
 }
 
+static void TestSpawnsDuringCensus()
+{
+	SpawnsDuringCensus<int> spawns;
+	std::vector<int> counts(2, 0);
+	const auto finish = [&] {
+		counts.assign(2, 0);
+		spawns.Finish([](uint64_t key, int& alive) { return alive == 0 || key == 4; }, [&](int c) { ++counts[c]; });
+	};
+	spawns.Start();
+	spawns.Spawned(1, 1, 0);
+	spawns.Spawned(2, 1, 0);
+	spawns.Spawned(3, 0, 0); // destroyed before the census ended
+	spawns.Spawned(4, 1, 1); // queued for removal since
+	spawns.Spawned(5, 1, 1);
+	spawns.Seen(1);  // the census came across it: counted there already
+	spawns.Seen(99); // an older creature
+	finish();
+	CHECK(counts[0] == 1 && counts[1] == 1);
+	finish(); // nothing is added twice
+	CHECK(counts[0] == 0 && counts[1] == 0);
+	spawns.Spawned(6, 1, 0);
+	spawns.Start(); // a census that was stopped and started over
+	finish();
+	CHECK(counts[0] == 0);
+}
+
 int main(int argc, char** argv)
 {
 	TestStrings();
@@ -1516,6 +1542,7 @@ int main(int argc, char** argv)
 	TestMeshZoneStop();
 	TestChurnAndSources();
 	TestUnderpopulation();
+	TestSpawnsDuringCensus();
 
 	if (argc > 1)
 		TestConfigFile(argv[1], argc > 2 && std::string(argv[2]) == "--shipped");

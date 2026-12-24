@@ -168,7 +168,7 @@ namespace
 
 	// Wild spawns the hook counted while a census was running. The census result replaces the live
 	// counts when it finishes, so these are added back on top or they would be lost until the next pass.
-	std::vector<int> g_spawned_during_census;
+	SpawnsDuringCensus<TWeakObjectPtr<APrimalDinoCharacter>> g_spawned_during_census;
 
 	std::deque<QueueItem> g_queue;
 	std::unordered_set<uint64_t> g_queued; // weak pointer keys already in the queue
@@ -1081,7 +1081,7 @@ namespace
 		g_band_building_by_class.clear();
 		g_band_seen_building.clear();
 		g_player_positions = PlayerPositions();
-		g_spawned_during_census.assign(g_classes.size(), 0);
+		g_spawned_during_census.Start();
 
 		g_building = Report();
 		g_building.family_wild.assign(g_settings.report_families.size(), 0);
@@ -1123,6 +1123,7 @@ namespace
 
 	void CountCreature(APrimalDinoCharacter* dino)
 	{
+		g_spawned_during_census.Seen(WeakKey(GetWeakReference(dino)));
 		const Kind kind = Classify(dino);
 		if (kind == Kind::Other)
 			return;
@@ -1562,12 +1563,9 @@ namespace
 		for (size_t c = 0; c < plan.class_counts.size() && c < g_class_counts.size(); ++c)
 			g_class_counts[c] = plan.class_counts[c];
 		g_group_counts = plan.group_counts;
-		for (size_t c = 0; c < g_spawned_during_census.size() && c < g_class_counts.size(); ++c)
-		{
-			if (g_spawned_during_census[c] != 0)
-				AdjustCounts(static_cast<int>(c), g_spawned_during_census[c]);
-		}
-		g_spawned_during_census.clear();
+		g_spawned_during_census.Finish(
+			[&](uint64_t key, TWeakObjectPtr<APrimalDinoCharacter>& creature) { return creature.Get() == nullptr || leaving.count(key) > 0; },
+			[](int class_index) { AdjustCounts(class_index, +1); });
 		g_counts_ready = true;
 
 		size_t newly_queued = 0;
@@ -1879,9 +1877,8 @@ namespace
 			NoteZoneOutcome(zone, class_index, !kept, dino->GetLocation());
 		if (kept && g_census_running)
 		{
-			if (g_spawned_during_census.size() <= static_cast<size_t>(class_index))
-				g_spawned_during_census.resize(class_index + 1, 0);
-			++g_spawned_during_census[class_index];
+			const TWeakObjectPtr<APrimalDinoCharacter> weak = GetWeakReference(dino);
+			g_spawned_during_census.Spawned(WeakKey(weak), weak, class_index);
 		}
 	}
 

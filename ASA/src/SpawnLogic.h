@@ -1245,6 +1245,38 @@ namespace SpawnControl
 	// Removal plan
 	// ------------------------------------------------------------------------------------------
 
+	// Creatures that appeared while a census was running. The census may still come across them itself, so only
+	// the ones it did not see are added to its result.
+	template <typename Ref>
+	class SpawnsDuringCensus
+	{
+	public:
+		void Start() { spawned_.clear(); }
+		void Spawned(uint64_t key, Ref creature, int class_index) { spawned_[key] = Entry{ std::move(creature), class_index }; }
+		void Seen(uint64_t key) { spawned_.erase(key); }
+
+		// Calls add(class_index) for each creature the census did not see, without those gone(key, creature) says
+		// have been removed since. Empty afterwards.
+		template <typename Gone, typename Add>
+		void Finish(Gone gone, Add add)
+		{
+			for (auto& [key, entry] : spawned_)
+			{
+				if (!gone(key, entry.creature))
+					add(entry.class_index);
+			}
+			spawned_.clear();
+		}
+
+	private:
+		struct Entry
+		{
+			Ref creature{};
+			int class_index = 0;
+		};
+		std::unordered_map<uint64_t, Entry> spawned_;
+	};
+
 	// One wild, unowned, non-mission creature seen by a census pass.
 	struct Creature
 	{
