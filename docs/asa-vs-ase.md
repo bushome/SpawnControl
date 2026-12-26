@@ -40,7 +40,7 @@ for ASA maps.
 
 ## For developers
 
-- Keep `SpawnLogic.h` and `tests/logic_tests.cpp` byte-identical in both folders.
+- Keep `SpawnLogic.h`, `FrameWork.h` and `tests/logic_tests.cpp` byte-identical in both folders.
 - ASE gets locations with `ActorLocation(actor)`; its `VTraceSingleBP` takes non-const vectors and no
   debug-draw argument.
 - The ASE build treats `sscanf` as an error (C4996); use `std::from_chars` or similar there.

@@ -61,7 +61,7 @@ reloading is enabled in ArkServerApi's own `config.json`, it swaps it in.
 
 1. Run `SpawnControl.List`. The first line shows the map name the server reports and which config section is
    in use. If it says `section none`, add a section under `Maps` with that name and run `SpawnControl.Reload`.
-2. `SpawnControl.List verbose` ends with the ten largest classes that have no rule. These are candidates for a limit.
+2. `SpawnControl.List verbose` ends with the ten largest classes that have no limit. These are candidates for a limit.
 3. `SpawnControl.List <text>` shows every class whose path contains the text, with wild and mission counts
    and the full path to paste into the config, e.g. `SpawnControl.List otter`.
 4. Once the map has settled, survey it and set limits as in [Limits and churn](../docs/limits-and-churn.md).
@@ -101,9 +101,10 @@ on a server. `--shipped` also checks it against the shipped values.
 | File | Purpose |
 |---|---|
 | `src\Main.cpp` | Census, spawn hook, removal queue, commands. |
+| `src\FrameWork.h` | Spreads per-second work over the frames and runs the census planning on a background thread. No game dependencies. Same file in `..\ASA`. |
 | `src\SpawnLogic.h` | Config parsing, class rules, removal plan. No game dependencies. Same file in `..\ASA`. |
 | `configs\config.json` | Default configuration (same file as ASA; the Lost Colony section is unused on ASE). |
 | `configs\config.commented.json` | The same configuration with every setting explained. Not read by the plugin. |
 | `configs\PluginInfo.json` | Plugin metadata read by ArkServerApi. |
-| `tests\logic_tests.cpp` | Stand-alone tests for `SpawnLogic.h` and the shipped config. |
+| `tests\logic_tests.cpp` | Stand-alone tests for `SpawnLogic.h`, `FrameWork.h` and the shipped config. |
 | `extern\AseApi` | AseApi submodule the plugin builds against. |

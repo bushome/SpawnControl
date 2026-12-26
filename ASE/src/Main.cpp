@@ -2,7 +2,7 @@
 // shared group limits, without touching tamed, player-owned or mission creatures.
 //
 // How it works:
-//   - A census walks the level actor lists a slice per second (CensusActorsPerTick), counts every wild
+//   - A census walks the level actor lists a slice every frame (CensusActorsPerTick a second), counts every wild
 //     creature by class and, at the end of each pass, plans which ones to remove so every rule holds.
 //     Blocked classes go first, then the creatures farthest from any player.
 //   - APrimalDinoCharacter::BeginPlay is hooked. Once a census has finished, a creature that appears over
@@ -16,8 +16,8 @@
 //   - Removals never happen in the hook or in bulk: a queue drains RemovalsPerTick creatures per second,
 //     each re-checked before it is destroyed (still wild, still not a mission creature, rule still set).
 //
-// Everything runs on the game thread (the hook, ArkServerApi's one-second timer callback and the commands), so
-// the globals below need no locking.
+// Hooks, callbacks (every frame and once a second) and commands all run on the game thread, so nothing here is
+// locked. The census planner is the one other thread; it gets copied data only.
 
 #include <bit> // ArkServerApi's UE.h uses std::bit_cast without including <bit>
 
@@ -36,6 +36,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -45,6 +46,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "FrameWork.h"
 #include "SpawnLogic.h"
 #include "PluginGuards.h"
 
@@ -177,6 +179,14 @@ namespace
 	// Census in progress.
 	bool g_census_running = false;
 	int g_seconds_since_census = 0;
+	// A census counts the creatures a few per frame, then checks which of them have gone since, then plans the
+	// removals on another thread. Under-mesh checks and removals wait during the last two (a few frames), so
+	// the plan still fits the world when it is applied.
+	enum class CensusPhase { Counting, Checking, Planning };
+	CensusPhase g_census_phase = CensusPhase::Counting;
+	std::vector<char> g_item_leaving;             // per census item: gone, or already queued for removal
+	std::unordered_set<uint64_t> g_leaving;       // creatures queued when the counting ended
+	constexpr size_t kLeavingChecksPerFrame = 5000;
 	size_t g_census_level = 0;
 	int g_census_actor = 0;
 	Clock::time_point g_census_started{};
@@ -194,6 +204,7 @@ namespace
 		int class_index = 0;
 		uint64_t key = 0;
 		double player_distance = 0;
+		double first_seen = 0;   // seconds since load
 	};
 	std::unordered_map<uint64_t, double> g_first_seen;
 	std::unordered_map<uint64_t, double> g_first_seen_building;
@@ -228,8 +239,14 @@ namespace
 		}
 		double Average() const { return ticks > 0 ? total_ms / ticks : 0.0; }
 	};
-	Timing g_census_timing;  // ticks that ran a census slice
-	Timing g_drain_timing;   // ticks that removed at least one creature
+	Timing g_frame_timing;   // everything below together, frames with work to do
+	Timing g_census_timing;  // frames that ran a census slice
+	Timing g_mesh_timing;    // frames that ran under-mesh checks
+	Timing g_drain_timing;   // frames that removed at least one creature
+	Clock::time_point g_last_frame{};
+	FrameShare g_census_share, g_mesh_share, g_mesh_pop_share, g_drain_share;
+	int g_drain_budget = 0;     // removals left this second
+	size_t g_drain_to_look = 0; // queue entries left to look at this second: each gets one try a second
 	size_t g_hook_calls = 0;
 
 	bool g_hook_installed = false;
@@ -325,9 +342,47 @@ namespace
 		double ground_below = 0;    // with TraceGround: how far below the creature the first surface is (units)
 	};
 	constexpr size_t kMeshRecent = 10;
-	constexpr size_t kMeshPopsPerSecond = 5000;     // stasised creatures are skipped cheaply, but not without end
+	constexpr int kMeshPopsPerSecond = 5000;     // stasised creatures are skipped cheaply, but not without end
 	constexpr size_t kMeshLogsPerMinute = 20;          // report mode: suspect lines; removing: removal lines
-	std::deque<MeshCandidate> g_mesh_queue;
+	std::vector<MeshCandidate> g_mesh_queue;    // in random order, taken from the back
+
+	// What the planning thread gets and gives back. Copies only: it never touches a game object.
+	struct CensusPlanInput
+	{
+		std::vector<CensusItem> items;
+		std::vector<char> leaving;
+		std::vector<ClassRule> rules;
+		std::vector<GroupRule> groups;
+		std::vector<DensityRule> density;
+		DensitySkip density_skip;
+		double overlap_fraction = 0.5;
+		bool under_mesh = false;
+		std::vector<RefreshItem> refresh_items;
+		size_t refresh_quota = 0;
+		double now = 0, refresh_min_age = 0, refresh_player_distance = 0;
+		std::unordered_map<uint64_t, double> old_first_seen; // only to be freed over there
+		std::unordered_set<uint64_t> old_summoned;           // the same
+	};
+	struct CensusPlan
+	{
+		std::vector<CensusItem> items;
+		Plan plan;
+		std::vector<MeshCandidate> mesh_queue;
+		std::vector<RefreshItem> refresh;
+		double plan_ms = 0;
+	};
+	std::unordered_map<uint64_t, double> g_old_first_seen;
+	std::unordered_set<uint64_t> g_old_summoned;
+	BackgroundTask<CensusPlan> g_planner;   // cancelled in Plugin_Unload
+
+	// Drops a running census, whatever it is doing; a new one starts within a second.
+	void RestartCensus()
+	{
+		g_planner.Cancel();
+		g_census_running = false;
+		g_census_phase = CensusPhase::Counting;
+		g_seconds_since_census = g_settings.census_interval_seconds;
+	}
 	std::deque<MeshSuspect> g_mesh_recent;
 	std::unordered_set<uint64_t> g_mesh_reported;
 	uint64_t g_mesh_checks = 0;
@@ -785,18 +840,18 @@ namespace
 			g_settings = std::move(settings);
 			g_settings_loaded = true;
 			ApplyRules();
+			if (g_census_running && g_census_phase != CensusPhase::Counting)
+				RestartCensus(); // it is planning with the old rules
 			if (buffs_changed)
 			{
 				// Recount before enforcing limits with a different protected population.
 				g_counts_ready = false;
-				g_census_running = false;
-				g_seconds_since_census = g_settings.census_interval_seconds;
+				RestartCensus();
 			}
 			if (families_changed && (g_census_running || g_have_report))
 			{
 				// The running census and the last report count families by their place in the old list.
-				g_census_running = false;
-				g_seconds_since_census = g_settings.census_interval_seconds;
+				RestartCensus();
 				g_last.family_wild.clear();
 				g_last.family_mission.clear();
 			}
@@ -945,18 +1000,20 @@ namespace
 		g_removed_since_log.clear();
 	}
 
-	void DrainQueue()
+	// Removes up to `allowance` queued creatures. Each entry is looked at once a second at most, so a creature
+	// near a player still gets its tries a second apart.
+	void DrainQueue(int allowance)
 	{
-		const std::vector<FVector> players = g_queue.empty() ? std::vector<FVector>() : PlayerPositions();
-		int budget = g_settings.removals_per_tick;
-		size_t looked = 0;
-		const size_t limit = g_queue.size();
+		int budget = (std::min)(allowance, g_drain_budget);
+		if (budget <= 0 || g_queue.empty() || g_drain_to_look == 0)
+			return;
+		const std::vector<FVector> players = PlayerPositions();
 
-		while (budget > 0 && !g_queue.empty() && looked < limit)
+		while (budget > 0 && !g_queue.empty() && g_drain_to_look > 0)
 		{
 			QueueItem item = g_queue.front();
 			g_queue.pop_front();
-			++looked;
+			--g_drain_to_look;
 
 			APrimalDinoCharacter* dino = item.creature.Get();
 			const bool valid_class = item.class_index >= 0 && static_cast<size_t>(item.class_index) < g_classes.size();
@@ -974,6 +1031,7 @@ namespace
 				++g_refreshed_total;
 				++g_refreshed_since_log[item.class_index];
 				--budget;
+				--g_drain_budget;
 				continue;
 			}
 			if (dino == nullptr || !valid_class || Classify(dino) != Kind::Wild || g_classes[item.class_index].rule.is_protected ||
@@ -1008,6 +1066,7 @@ namespace
 			++g_removed_total;
 			++g_removed_since_log[item.class_index];
 			--budget;
+			--g_drain_budget;
 		}
 	}
 
@@ -1018,6 +1077,7 @@ namespace
 	void StartCensus()
 	{
 		g_census_running = true;
+		g_census_phase = CensusPhase::Counting;
 		g_buff_class_matches.clear(); // by address: looked up again each census
 		g_census_level = 0;
 		g_census_actor = 0;
@@ -1025,6 +1085,10 @@ namespace
 		g_census_items.clear();
 		g_refresh_items.clear();
 		g_first_seen_building.clear();
+		// Room for about as many as last time, so no frame has to move the whole list to make space.
+		g_census_items.reserve(g_last.wild + g_last.wild / 8);
+		g_refresh_items.reserve(g_first_seen.size() + g_first_seen.size() / 8);
+		g_first_seen_building.reserve(g_first_seen.size() + g_first_seen.size() / 8);
 		g_player_positions = PlayerPositions();
 		g_spawned_during_census.Start();
 
@@ -1087,7 +1151,8 @@ namespace
 			refresh.creature = GetWeakReference(dino);
 			refresh.key = WeakKey(refresh.creature);
 			const auto seen = g_first_seen.find(refresh.key);
-			g_first_seen_building[refresh.key] = seen != g_first_seen.end() ? seen->second : SecondsSinceLoad();
+			refresh.first_seen = seen != g_first_seen.end() ? seen->second : SecondsSinceLoad();
+			g_first_seen_building[refresh.key] = refresh.first_seen;
 			if (RefreshAllowedNow(dino))
 			{
 				const FVector location = ActorLocation(dino);
@@ -1125,44 +1190,28 @@ namespace
 			}
 		}
 		g_census_items.push_back(item);
+		if (!g_creature_zone.empty())
+		{
+			// This census gets the next number once it is done.
+			const auto origin = g_creature_zone.find(WeakKey(item.creature));
+			if (origin != g_creature_zone.end())
+				origin->second.last_seen = g_census_number + 1;
+		}
 	}
 
-	// Queues this census's share of the rolling refresh: enough that the wild population turns over in
-	// Refresh.TurnoverHours, oldest first. Ages only count from plugin load.
-	void PlanRefreshFromCensus()
+	// This census's share of the rolling refresh: enough that the wild population turns over in
+	// Refresh.TurnoverHours, oldest first. Ages only count from plugin load. The planning thread picks them.
+	size_t RefreshShareOfCensus(double now)
 	{
-		g_first_seen.swap(g_first_seen_building);
-		g_first_seen_building.clear();
-		g_summoned.swap(g_summoned_building); // drops creatures that are gone
-		g_summoned_building.clear();
 		if (g_settings.refresh_hours <= 0)
 		{
 			g_refresh_items.clear();
 			g_last_refresh_plan = -1;
-			return;
+			return 0;
 		}
-
-		const double now = SecondsSinceLoad();
 		const double elapsed = g_last_refresh_plan < 0 ? 0 : now - g_last_refresh_plan;
 		g_last_refresh_plan = now;
-		const size_t quota = RefreshQuota(g_first_seen.size(), elapsed, g_settings.refresh_hours, g_refresh_carry);
-
-		std::vector<RefreshCandidate> candidates;
-		candidates.reserve(g_refresh_items.size());
-		for (size_t i = 0; i < g_refresh_items.size(); ++i)
-		{
-			const auto seen = g_first_seen.find(g_refresh_items[i].key);
-			const double age = seen != g_first_seen.end() ? now - seen->second : 0;
-			candidates.push_back({ i, age, g_refresh_items[i].player_distance });
-		}
-		for (size_t i : PlanRefresh(std::move(candidates), quota, g_settings.refresh_min_age_minutes * 60.0,
-			g_settings.refresh_player_distance))
-		{
-			APrimalDinoCharacter* dino = g_refresh_items[i].creature.Get();
-			if (dino != nullptr)
-				Enqueue(dino, g_refresh_items[i].class_index, true);
-		}
-		g_refresh_items.clear();
+		return RefreshQuota(g_first_seen.size(), elapsed, g_settings.refresh_hours, g_refresh_carry);
 	}
 
 	// Writes this map's auto areas to <Map>.auto.json in the SharedConfig folder, through a temporary file so
@@ -1324,48 +1373,135 @@ namespace
 				<< static_cast<int>(g_usual[c].usual + 0.5) << " (" << static_cast<int>(share * 100 + 0.5) << "%)\n";
 	}
 
-	void FinishCensus()
+	std::unordered_set<uint64_t> QueuedForRemoval()
 	{
-		g_census_running = false;
-		g_seconds_since_census = 0;
+		std::unordered_set<uint64_t> keys;
+		for (const QueueItem& item : g_queue)
+		{
+			if (!item.refresh)
+				keys.insert(WeakKey(item.creature));
+		}
+		return keys;
+	}
+
+	// Runs on the planning thread: works on its input alone, no globals and no game objects.
+	CensusPlan PlanCensus(CensusPlanInput input)
+	{
+		const auto start = Clock::now();
+		CensusPlan result;
+		result.items = std::move(input.items);
+
+		std::vector<Creature> creatures;
+		creatures.reserve(result.items.size());
+		for (size_t i = 0; i < result.items.size(); ++i)
+		{
+			const CensusItem& item = result.items[i];
+			creatures.push_back({ i, item.class_index, item.player_distance, item.x, item.y, item.z, item.in_cave, item.in_block_area,
+				item.radius, item.attached, item.buff_protected, input.leaving[i] != 0, item.taming });
+		}
+		result.plan = PlanRemovals(input.rules, input.groups, creatures, input.density, input.density_skip, input.overlap_fraction);
+
+		if (input.under_mesh)
+		{
+			for (const CensusItem& item : result.items)
+			{
+				const ClassRule& rule = input.rules[item.class_index];
+				if (rule.under_mesh && !rule.is_protected && !item.in_cave && (!item.in_block_area || item.buff_protected))
+					result.mesh_queue.push_back({ item.creature, item.class_index });
+			}
+			// Shuffled, so when the budget does not reach the end before the next census, a different part
+			// of the map goes untested each time instead of always the same one.
+			std::mt19937 rng(std::random_device{}());
+			std::shuffle(result.mesh_queue.begin(), result.mesh_queue.end(), rng);
+		}
+
+		std::vector<RefreshCandidate> candidates;
+		candidates.reserve(input.refresh_items.size());
+		for (size_t i = 0; i < input.refresh_items.size(); ++i)
+			candidates.push_back({ i, input.now - input.refresh_items[i].first_seen, input.refresh_items[i].player_distance });
+		for (size_t i : PlanRefresh(std::move(candidates), input.refresh_quota, input.refresh_min_age, input.refresh_player_distance))
+			result.refresh.push_back(input.refresh_items[i]);
+
+		result.plan_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+		return result;
+	}
+
+	// Every actor has been looked at.
+	void FinishCounting()
+	{
 		RunAutoBlock(); // new areas apply from the next census
 		RunAutoDisableZones();
 		EnableNamedZones(false);
 
-		std::vector<ClassRule> rules;
-		rules.reserve(g_classes.size());
-		for (const ClassEntry& entry : g_classes)
-			rules.push_back(entry.rule);
+		g_first_seen.swap(g_first_seen_building);
+		g_old_first_seen = std::exchange(g_first_seen_building, {});
+		g_summoned.swap(g_summoned_building); // drops creatures that are gone
+		g_old_summoned = std::exchange(g_summoned_building, {});
 
 		// Picked by an earlier census and still waiting. Refresh picks may be dropped again, so those count.
-		// One destroyed since this census saw it is gone as well.
-		std::unordered_set<uint64_t> leaving;
-		for (const QueueItem& item : g_queue)
-		{
-			if (!item.refresh)
-				leaving.insert(WeakKey(item.creature));
-		}
+		g_leaving = QueuedForRemoval();
+		g_item_leaving.clear();
+		g_item_leaving.reserve(g_census_items.size());
+		g_census_phase = CensusPhase::Checking;
+	}
 
-		std::vector<Creature> creatures;
-		creatures.reserve(g_census_items.size());
-		for (size_t i = 0; i < g_census_items.size(); ++i)
+	void StartPlanning()
+	{
+		CensusPlanInput input;
+		input.items = std::move(g_census_items);
+		input.leaving = std::move(g_item_leaving);
+		input.rules.reserve(g_classes.size());
+		for (const ClassEntry& entry : g_classes)
+			input.rules.push_back(entry.rule);
+		if (g_rules != nullptr)
 		{
-			CensusItem& item = g_census_items[i];
-			creatures.push_back({ i, item.class_index, item.player_distance, item.x, item.y, item.z, item.in_cave, item.in_block_area,
-				item.radius, item.attached, item.buff_protected,
-				item.creature.Get() == nullptr || leaving.count(WeakKey(item.creature)) > 0, item.taming });
+			input.groups = g_rules->groups;
+			input.density = g_rules->density;
+			input.density_skip = g_rules->density_skip;
+			input.overlap_fraction = g_rules->overlap.fraction;
+			input.under_mesh = g_rules->under_mesh.enabled;
 		}
+		input.now = SecondsSinceLoad();
+		input.refresh_quota = RefreshShareOfCensus(input.now);
+		input.refresh_items = std::move(g_refresh_items);
+		input.refresh_min_age = g_settings.refresh_min_age_minutes * 60.0;
+		input.refresh_player_distance = g_settings.refresh_player_distance;
+		input.old_first_seen = std::move(g_old_first_seen);
+		input.old_summoned = std::move(g_old_summoned);
+		g_census_items.clear();
+		g_item_leaving.clear();
+		g_refresh_items.clear();
+		g_old_first_seen.clear();
+		g_old_summoned.clear();
+		g_leaving.clear();
 
-		static const std::vector<GroupRule> no_groups;
-		static const std::vector<DensityRule> no_density;
-		const std::vector<GroupRule>& groups = g_rules != nullptr ? g_rules->groups : no_groups;
-		const std::vector<DensityRule>& density = g_rules != nullptr ? g_rules->density : no_density;
-		static const DensitySkip default_skip;
-		const DensitySkip& skip = g_rules != nullptr ? g_rules->density_skip : default_skip;
-		const double overlap_fraction = g_rules != nullptr ? g_rules->overlap.fraction : 0.5;
-		const auto plan_start = Clock::now();
-		const Plan plan = PlanRemovals(rules, groups, creatures, density, skip, overlap_fraction);
-		const double plan_ms = std::chrono::duration<double, std::milli>(Clock::now() - plan_start).count();
+		g_planner.Start([input = std::move(input)]() mutable { return PlanCensus(std::move(input)); });
+		g_census_phase = CensusPhase::Planning;
+	}
+
+	// Which counted creatures are gone or on their way out, a few thousand per frame.
+	void StepChecking()
+	{
+		for (size_t n = 0; n < kLeavingChecksPerFrame && g_item_leaving.size() < g_census_items.size(); ++n)
+		{
+			CensusItem& item = g_census_items[g_item_leaving.size()];
+			g_item_leaving.push_back(item.creature.Get() == nullptr ||
+				(!g_leaving.empty() && g_leaving.count(WeakKey(item.creature)) > 0));
+		}
+		if (g_item_leaving.size() == g_census_items.size())
+			StartPlanning();
+	}
+
+	// The plan is back: take over its counts and queue its removals.
+	void ApplyCensusPlan(CensusPlan& result)
+	{
+		g_census_running = false;
+		g_census_phase = CensusPhase::Counting;
+		g_seconds_since_census = 0;
+		g_census_items = std::move(result.items);
+		const Plan& plan = result.plan;
+		const double plan_ms = result.plan_ms;
+		const std::unordered_set<uint64_t> leaving = QueuedForRemoval();
 
 		// Live counts start from what each rule leaves after the planned removals.
 		g_class_counts.assign(g_classes.size(), 0);
@@ -1395,20 +1531,12 @@ namespace
 		g_building.in_block_area = plan.in_block_area;
 		g_building.overlapping = plan.overlapping;
 		g_building.plan_ms = plan_ms;
-		if (plan_ms > 50)
-			PluginLog()->warn("Census planning took {:.0f} ms for {} creatures", plan_ms, creatures.size());
 		g_building.overlap_samples = plan.overlap_samples;
 
 		++g_census_number;
 		UpdateUsualCounts(plan.class_counts);
 		if (!g_creature_zone.empty())
 		{
-			for (const CensusItem& item : g_census_items)
-			{
-				const auto origin = g_creature_zone.find(WeakKey(item.creature));
-				if (origin != g_creature_zone.end())
-					origin->second.last_seen = g_census_number;
-			}
 			// Gone since the census before last (spawns during a census carry the number they spawned at).
 			for (auto it = g_creature_zone.begin(); it != g_creature_zone.end();)
 				it = it->second.last_seen + 1 < g_census_number ? g_creature_zone.erase(it) : std::next(it);
@@ -1417,20 +1545,7 @@ namespace
 			// Forgotten only after many censuses: on a map where tests are expensive (Aberration: ~260 us each) a low
 			// ChecksPerSecond reaches each creature only every several censuses, and the second strike must still count.
 			it = it->second + kMeshStrikeCensuses < g_census_number ? g_mesh_first_below.erase(it) : std::next(it);
-		g_mesh_queue.clear();
-		if (g_rules != nullptr && g_rules->under_mesh.enabled)
-		{
-			for (const CensusItem& item : g_census_items)
-			{
-				const ClassRule& rule = g_classes[item.class_index].rule;
-				if (rule.under_mesh && !rule.is_protected && !item.in_cave && (!item.in_block_area || item.buff_protected))
-					g_mesh_queue.push_back({ item.creature, item.class_index });
-			}
-			// Shuffled, so when the budget does not reach the end before the next census, a different part
-			// of the map goes untested each time instead of always the same one.
-			static std::mt19937 shuffle_rng(std::random_device{}());
-			std::shuffle(g_mesh_queue.begin(), g_mesh_queue.end(), shuffle_rng);
-		}
+		g_mesh_queue = std::move(result.mesh_queue);
 		g_building.hotspots = plan.hotspots;
 		g_building.wild_by_class.resize(g_classes.size(), 0);
 		g_building.mission_by_class.resize(g_classes.size(), 0);
@@ -1440,7 +1555,12 @@ namespace
 		g_have_report = true;
 		g_census_items.clear();
 
-		PlanRefreshFromCensus();
+		for (RefreshItem& pick : result.refresh)
+		{
+			APrimalDinoCharacter* dino = pick.creature.Get();
+			if (dino != nullptr)
+				Enqueue(dino, pick.class_index, true);
+		}
 
 		if (plan.remove.size() > 0)
 			PluginLog()->info("Census: {} wild ({} summoned), {} mission; {} over the rules ({} blocked, {} over limit, {} over group, "
@@ -1449,8 +1569,8 @@ namespace
 				newly_queued, g_queue.size());
 	}
 
-	// One slice of the census: up to CensusActorsPerTick level actors.
-	void StepCensus()
+	// One frame's slice of the count: up to `budget` level actors.
+	void StepCounting(int budget)
 	{
 		UWorld* world = World();
 		if (world == nullptr)
@@ -1458,14 +1578,13 @@ namespace
 
 		UClass* dino_class = APrimalDinoCharacter::GetPrivateStaticClass();
 		UClass* zone_class = g_zone_hook_installed ? ANPCZoneManager::GetPrivateStaticClass() : nullptr;
-		int budget = g_settings.census_actors_per_tick;
-		TArray<ULevel*> levels = world->LevelsField();
+		TArray<ULevel*>& levels = world->LevelsField();
 
 		while (budget > 0)
 		{
 			if (g_census_level >= static_cast<size_t>(levels.Num()))
 			{
-				FinishCensus();
+				FinishCounting();
 				return;
 			}
 
@@ -2042,7 +2161,59 @@ namespace
 	// Timer
 	// ------------------------------------------------------------------------------------------
 
-	void MeshTick();
+	void MeshTick(double seconds);
+
+	void StepCensus(double seconds)
+	{
+		switch (g_census_phase)
+		{
+		case CensusPhase::Counting:
+			StepCounting(g_census_share.Take(g_settings.census_actors_per_tick, seconds));
+			break;
+		case CensusPhase::Checking:
+			StepChecking();
+			break;
+		case CensusPhase::Planning:
+			if (const std::unique_ptr<CensusPlan> plan = g_planner.Take())
+				ApplyCensusPlan(*plan);
+			break;
+		}
+	}
+
+	double MsSince(Clock::time_point start) { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
+
+	// Every frame: this frame's share of the census, the under-mesh checks and the removals.
+	void OnFrame()
+	{
+		const auto start = Clock::now();
+		const double seconds = g_last_frame == Clock::time_point{} ? 0.0 : std::chrono::duration<double>(start - g_last_frame).count();
+		g_last_frame = start;
+		if (!g_settings_loaded || !g_map_known || World() == nullptr)
+			return;
+		if (!g_census_running && g_mesh_queue.empty() && g_queue.empty())
+			return;
+
+		if (g_census_running)
+		{
+			StepCensus(seconds);
+			g_census_timing.Add(MsSince(start));
+		}
+		if (!g_census_running || g_census_phase == CensusPhase::Counting)
+		{
+			const size_t checks_before = g_mesh_checks;
+			const auto mesh_start = Clock::now();
+			MeshTick(seconds);
+			if (g_mesh_checks != checks_before)
+				g_mesh_timing.Add(MsSince(mesh_start));
+
+			const size_t removed_before = g_removed_total + g_refreshed_total;
+			const auto drain_start = Clock::now();
+			DrainQueue(g_drain_share.Take(g_settings.removals_per_tick, seconds));
+			if (g_removed_total + g_refreshed_total != removed_before)
+				g_drain_timing.Add(MsSince(drain_start));
+		}
+		g_frame_timing.Add(MsSince(start));
+	}
 
 	void OnTimer()
 	{
@@ -2054,16 +2225,8 @@ namespace
 			ApplyRules();
 
 		DropGoneZones();
-		if (g_census_running)
-		{
-			const auto start = Clock::now();
-			StepCensus();
-			g_census_timing.Add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
-		}
-		else if (++g_seconds_since_census >= g_settings.census_interval_seconds || !g_have_report)
-		{
+		if (!g_census_running && (++g_seconds_since_census >= g_settings.census_interval_seconds || !g_have_report))
 			StartCensus();
-		}
 
 		if (++g_seconds_since_log >= kLogIntervalSeconds)
 		{
@@ -2072,16 +2235,8 @@ namespace
 			LogRemovals();
 		}
 
-		MeshTick();
-
-		if (!g_queue.empty())
-		{
-			const size_t removed_before = g_removed_total;
-			const auto start = Clock::now();
-			DrainQueue();
-			if (g_removed_total != removed_before)
-				g_drain_timing.Add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
-		}
+		g_drain_budget = g_settings.removals_per_tick;
+		g_drain_to_look = g_queue.size();
 	}
 
 	// A creature found below the surface on two censuses is queued for removal like a block-area creature.
@@ -2155,17 +2310,17 @@ namespace
 		return GroundBelow::Found;
 	}
 
-	void MeshTick()
+	void MeshTick(double seconds)
 	{
 		if (g_rules == nullptr || !g_rules->under_mesh.enabled || g_mesh_queue.empty())
 			return;
-		int budget = g_rules->under_mesh.checks_per_second;
-		size_t pops = 0;
-		while (budget > 0 && pops < kMeshPopsPerSecond && !g_mesh_queue.empty())
+		int budget = g_mesh_share.Take(g_rules->under_mesh.checks_per_second, seconds);
+		int pops = g_mesh_pop_share.Take(kMeshPopsPerSecond, seconds);
+		while (budget > 0 && pops > 0 && !g_mesh_queue.empty())
 		{
-			MeshCandidate candidate = g_mesh_queue.front();
-			g_mesh_queue.pop_front();
-			++pops;
+			MeshCandidate candidate = g_mesh_queue.back();
+			g_mesh_queue.pop_back();
+			--pops;
 			APrimalDinoCharacter* dino = candidate.creature.Get();
 			if (dino == nullptr || Classify(dino) != Kind::Wild)
 				continue; // gone or tamed
@@ -2273,6 +2428,26 @@ namespace
 		catch (const std::exception& exception)
 		{
 			PluginLog()->error("Timer failed: {}", exception.what());
+		}
+	}
+
+	void SafeFrame()
+	{
+		static Clock::time_point last_logged{};
+		try
+		{
+			OnFrame();
+		}
+		catch (const std::exception& exception)
+		{
+			// Start over with a fresh census. Logged once a minute at most: this runs every frame.
+			RestartCensus();
+			const auto now = Clock::now();
+			if (last_logged == Clock::time_point{} || now - last_logged > std::chrono::minutes(1))
+			{
+				last_logged = now;
+				PluginLog()->error("Census or removal step failed: {}", exception.what());
+			}
 		}
 	}
 
@@ -2425,7 +2600,7 @@ namespace
 		{
 			out << std::fixed;
 			out.precision(1);
-			out << " (" << g_last.seconds << " s, " << g_last.actors << " actors, planned in " << g_last.plan_ms << " ms)";
+			out << " (" << g_last.seconds << " s, " << g_last.actors << " actors, planned in " << g_last.plan_ms << " ms in the background)";
 		}
 		out << ": " << g_last.wild << " wild, " << g_last.mission << " mission-owned";
 		if (g_last.summoned > 0)
@@ -2465,9 +2640,10 @@ namespace
 		}
 		out << " (skipped " << g_removed_skipped << "), spawn check avg " << (g_hook_calls > 0 ? g_hook_total_us / g_hook_calls : 0.0) << " us, max "
 			<< g_hook_max_us << " us\n";
-		out << "Per tick: census slice avg " << g_census_timing.Average() << " ms, max " << g_census_timing.max_ms
-			<< " ms; removals avg " << g_drain_timing.Average() << " ms, max " << g_drain_timing.max_ms << " ms ("
-			<< g_drain_timing.ticks << " ticks)\n";
+		out << "Per frame: all work avg " << g_frame_timing.Average() << " ms, max " << g_frame_timing.max_ms << " ms; census avg "
+			<< g_census_timing.Average() << " ms, max " << g_census_timing.max_ms << " ms; under-mesh checks avg "
+			<< g_mesh_timing.Average() << " ms, max " << g_mesh_timing.max_ms << " ms; removals avg " << g_drain_timing.Average()
+			<< " ms, max " << g_drain_timing.max_ms << " ms (" << g_drain_timing.ticks << " frames)\n";
 		if (g_settings.refresh_hours > 0)
 			out << "Rolling refresh: turnover " << g_settings.refresh_hours << " h, " << g_refreshed_total << " refreshed\n";
 		out << "Zone entries: " << g_entry_checks << " checked, " << g_entry_refused << " refused, avg "
@@ -2771,16 +2947,18 @@ namespace
 				<< g_last.family_mission[f] << " mission-owned\n";
 		}
 
-		// The ten largest classes without any rule: candidates for a limit.
+		// The ten largest classes nothing caps the number of: candidates for a limit. A density or overlap rule
+		// for every class doesn't cap a class, so it doesn't keep one off this list.
 		std::vector<std::pair<int, size_t>> unruled;
 		for (size_t c = 0; c < g_classes.size() && c < g_last.wild_by_class.size(); ++c)
 		{
-			if (!HasAnyRule(g_classes[c].rule) && !g_classes[c].rule.is_protected && g_last.wild_by_class[c] > 0)
+			const ClassRule& rule = g_classes[c].rule;
+			if (rule.limit == kNoLimit && rule.groups.empty() && !rule.blocked && !rule.is_protected && g_last.wild_by_class[c] > 0)
 				unruled.emplace_back(g_last.wild_by_class[c], c);
 		}
 		std::sort(unruled.begin(), unruled.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 		if (!unruled.empty())
-			out << "Largest without a rule:\n";
+			out << "Largest without a limit:\n";
 		for (size_t i = 0; i < unruled.size() && i < 10; ++i)
 			out << "  " << g_classes[unruled[i].second].info.short_name << ": " << unruled[i].first << "\n";
 		return out.str();
@@ -3139,12 +3317,14 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	commands.push_back(PluginGuards::RconCommand(kCmdRules, &RconRules));
 	commands.push_back(PluginGuards::RconCommand(kCmdExportSpots, &RconExportSpots));
 	commands.push_back(PluginGuards::TimerCallback(kTimerId, &SafeTimer));
+	commands.push_back(PluginGuards::TickCallback(kTimerId, [](float) { SafeFrame(); }));
 }
 
 // Called by ArkServerApi when the plugin is unloaded.
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
-	g_registrations.reset(); // removes the timer and commands, then disables the hooks that installed
+	g_registrations.reset(); // removes the callbacks and commands, then disables the hooks that installed
+	g_planner.Cancel();      // waits for a census plan still being made
 	g_entry_hook_installed = false;
 	g_hook_installed = false;
 	g_zone_hook_installed = false;

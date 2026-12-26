@@ -29,7 +29,7 @@ map. SpawnControl only takes its answer.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `ChecksPerSecond` | 20 | Tests per second (up to 1000). Each census queues the wild creatures and the timer tests them in a shuffled order, each creature once per census. A test costs about 20 µs; a 21,000-creature map needs roughly 200 a second to cover it every census. |
+| `ChecksPerSecond` | 20 | Tests per second (up to 1000), spread over the frames. Each census queues the wild creatures and they are tested in a shuffled order, each creature once per census. A test costs about 20 µs; a 21,000-creature map needs roughly 200 a second to cover it every census. |
 | `IncludeStasis` | false | Also test creatures in stasis, not only awake ones near players. This finds buried or broken spawners anywhere on the map. |
 | `Remove` | false | Remove creatures found below the surface on two separate censuses. Without it, suspects are only reported. |
 | `RemoveNoGround` | false | Without `Remove`: remove only creatures found below on two censuses with no ground within 100 foundations under them (fallen out of the world); report the rest. Suits maps whose ceilings, overhangs and stacked areas make the plain test unreliable. |

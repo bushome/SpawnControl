@@ -28,14 +28,15 @@ The first lines are the quick health check:
   means the map is steady.
 - **Warnings:** config warnings, unavailable hooks and how many classes are underpopulated, when applicable.
 
-`SpawnControl.List verbose` adds the rolling refresh total, spawn-check timing and per-tick time spent on census slices and
-removals (average and worst, in ms); zone entries checked and refused; zones held back for churning and the
+`SpawnControl.List verbose` adds the rolling refresh total, spawn-check timing and the time spent per frame on the census, under-mesh checks and
+removals, together and each (average and worst, in ms); zone entries checked and refused; zones held back for churning and the
 unheld zones feeding the most removals; underpopulated classes; every limited or blocked class and every group with its count now and
 each member's count; the density rules with the 10 fullest cubes each found last census, one per spot (count,
 location for `setplayerpos`, top classes); under-mesh results, repeat spots, stopped zones and block areas
 (auto areas marked `(auto)`); failing zones, auto-disabled zones (count; `List failing`
 lists them) and the zones named in `EnableZones` and `DisableZones`; on ASA, also spawn points and the Genesis ocean band; the report
-families; and the ten largest classes without a rule, which are the candidates for a limit.
+families; and the ten largest classes without a limit, which are the candidates for one. A `Density` or `Overlap` rule
+for every class doesn't cap a class, so it doesn't keep one off that list.
 
 **Failing zones** lists zones that keep trying and almost never spawn: at least 100 failed spawn
 passes since load (the game counts one failure per failed pass; zones pass every ~7 s, so about 12 minutes)
@@ -58,6 +59,8 @@ three quarters. Protected and blocked classes are skipped.
 Counts are the last census minus what it queued for removal, plus spawns since. Max values are kept since
 load.
 
-**Checking for hitches without a player online:** `List verbose` over RCON shows the worst tick the census and the
-removals have taken. A few milliseconds is invisible; if the removals' max climbs, lower `RemovalsPerTick`,
-and if the census slice's does, lower `CensusActorsPerTick`.
+**Checking for hitches without a player online:** `List verbose` over RCON shows the worst frame the census, the under-mesh
+checks and the removals have taken. A few milliseconds is invisible; if the removals' max climbs, lower
+`RemovalsPerTick`, if the under-mesh checks' does, lower `UnderMesh.ChecksPerSecond`, and if the census's does,
+lower `CensusActorsPerTick`. The census's planning time is shown too, but it runs on a background thread and
+holds up no frame.

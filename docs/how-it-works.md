@@ -8,8 +8,9 @@ the map. Only wild creatures are touched.
 
 ## The cycle
 
-1. **Census.** Every second the plugin looks at `CensusActorsPerTick` level actors. When it has been through
-   all of them (a few seconds on a busy map) it has a count of every wild creature by class, and it plans
+1. **Census.** The plugin looks at `CensusActorsPerTick` level actors a second, a few every frame. When it has
+   been through all of them (a few seconds, over half a minute on a very busy map) it has a count of every wild
+   creature by class. On a background thread, from copies of what it counted, it then plans
    which creatures to remove so every rule holds: blocked classes first, then, per rule, the creatures
    farthest from any player. A new pass starts every `CensusIntervalSeconds`.
 2. **Spawn check.** `APrimalDinoCharacter::BeginPlay` is hooked. Once the first census has finished, a wild
@@ -22,7 +23,7 @@ the map. Only wild creatures are touched.
    be removed. The spawn check above stays as the backstop for anything that still gets through. Zones that
    keep spawning over-limit creatures anyway are held back; see [Limits and churn](limits-and-churn.md).
 4. **Removal.** Nothing is removed in the hook or in bulk. The queue drains `RemovalsPerTick` creatures per
-   second. Each one is checked again first (still alive, still wild, not a mission creature, its class still
+   second, spread over the frames. Each one is checked again first (still alive, still wild, not a mission creature, its class still
    has a rule) and then destroyed: no corpse, no loot, no death effects. A creature within
    `NearPlayerDistance` of a player goes to the back of the queue, up to 30 times, so removals happen out of
    sight. The next census treats what is still queued as gone, so nothing extra is picked while a long queue

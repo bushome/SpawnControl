@@ -68,8 +68,8 @@ written twice takes the later value. `SpawnControl.Rules` shows the merged resul
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `RemovalsPerTick` | 10 | Most creatures removed per second. |
-| `CensusActorsPerTick` | 5000 | Level actors the census looks at per second. |
+| `RemovalsPerTick` | 10 | Most creatures removed per second, spread over the frames. |
+| `CensusActorsPerTick` | 5000 | Level actors the census looks at per second, spread over the frames. |
 | `CensusIntervalSeconds` | 60 | Seconds between census passes. |
 | `NearPlayerDistance` | 10000 | Unreal units (300 = one foundation). Queued creatures closer than this to a player wait. |
 | `RefuseFullEntries` | true | Let zones skip spawn entries whose creatures are all blocked or at their limit, and hold back zones that churn. See [Limits and churn](limits-and-churn.md#churn-guard). |

@@ -1,4 +1,4 @@
-// Stand-alone tests for src/SpawnLogic.h. No game, server API DLL or Windows needed.
+// Stand-alone tests for src/SpawnLogic.h and src/FrameWork.h. No game, server API DLL or Windows needed.
 //
 // Build and run from the project folder (any C++20 compiler):
 //   cl /std:c++20 /EHsc /I extern\AsaApi\AsaApi\Core\Public /I src tests\logic_tests.cpp && logic_tests.exe configs\config.json
@@ -15,8 +15,12 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <thread>
 
+#include "FrameWork.h"
 #include "SpawnLogic.h"
 
 using namespace SpawnControl;
@@ -1514,6 +1518,80 @@ static void TestSpawnsDuringCensus()
 	CHECK(counts[0] == 0);
 }
 
+static void TestFrameShare()
+{
+	// Whatever the frame rate, a second adds up to the rate and no frame gets more than its part.
+	for (const int fps : { 10, 28, 30, 60 })
+	{
+		for (const int rate : { 1, 10, 250, 5000 })
+		{
+			FrameShare share;
+			int total = 0, most = 0;
+			for (int frame = 0; frame < fps * 10; ++frame)
+			{
+				const int n = share.Take(rate, 1.0 / fps);
+				total += n;
+				most = (std::max)(most, n);
+			}
+			CHECK(total >= rate * 10 - 1 && total <= rate * 10);
+			CHECK(most <= rate / fps + 1);
+		}
+	}
+	FrameShare share;
+	CHECK(share.Take(5000, 60.0) == 500);   // a one-minute stall is not made up for
+	CHECK(share.Take(5000, 0.0) == 0 && share.Take(5000, -1.0) == 0 && share.Take(0, 1.0) == 0);
+	CHECK(share.Take(5000, std::numeric_limits<double>::quiet_NaN()) == 0);
+}
+
+static void TestBackgroundTask()
+{
+	const auto wait = [](auto& task)
+	{
+		for (;;)
+		{
+			if (auto result = task.Take())
+				return *result;
+			std::this_thread::yield();
+		}
+	};
+	BackgroundTask<int> task;
+	CHECK(!task.Running() && task.Take() == nullptr);
+	const auto caller = std::this_thread::get_id();
+	bool elsewhere = false;
+	task.Start([caller, &elsewhere] { elsewhere = std::this_thread::get_id() != caller; return 7; });
+	CHECK(task.Running());
+	CHECK(wait(task) == 7 && elsewhere);
+	CHECK(!task.Running() && task.Take() == nullptr);
+
+	// Move-only input, and a task that is replaced before anyone took its result.
+	task.Start([] { return 1; });
+	task.Start([value = std::make_unique<int>(2)] { return *value; });
+	CHECK(wait(task) == 2);
+
+	// What the work throws comes out of Take, once; the next task runs as usual.
+	task.Start([]() -> int { throw std::runtime_error("no plan"); });
+	bool threw = false;
+	while (!threw)
+	{
+		try { (void)task.Take(); std::this_thread::yield(); }
+		catch (const std::runtime_error&) { threw = true; }
+	}
+	CHECK(!task.Running());
+	task.Start([] { return 3; });
+	CHECK(wait(task) == 3);
+
+	// Cancel and the destructor wait for the work, so nothing of it outlives them.
+	const auto alive = std::make_shared<int>(0);
+	task.Start([alive] { return *alive; });
+	task.Cancel();
+	CHECK(!task.Running() && alive.use_count() == 1);
+	{
+		BackgroundTask<int> scoped;
+		scoped.Start([alive] { return *alive; });
+	}
+	CHECK(alive.use_count() == 1);
+}
+
 int main(int argc, char** argv)
 {
 	TestStrings();
@@ -1543,6 +1621,8 @@ int main(int argc, char** argv)
 	TestChurnAndSources();
 	TestUnderpopulation();
 	TestSpawnsDuringCensus();
+	TestFrameShare();
+	TestBackgroundTask();
 
 	if (argc > 1)
 		TestConfigFile(argv[1], argc > 2 && std::string(argv[2]) == "--shipped");
