@@ -78,6 +78,9 @@ reloading is enabled in ArkServerApi's own `config.json`, it swaps it in.
   function, usually because it is out of date for the game version. The census still enforces every rule,
   only less promptly.
 - **Checking for hitches without a player online.** See [Commands](../docs/commands.md#reading-spawncontrollist).
+- **Wild babies.** A mod that adds young wild creatures usually spawns the normal class, so they count toward
+  that class's limit and can be removed like the adults. `SpawnControl.List <text>` shows whether a mod uses a
+  class of its own.
 - **A count sits slightly over its limit.** Spawns between two census passes are checked against counts that
   include creatures killed since the last pass, so a class can float a little over or under its limit; each
   pass corrects it.
